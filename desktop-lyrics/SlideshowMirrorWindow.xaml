@@ -1,0 +1,24 @@
+<Window x:Class="DesktopLyrics.SlideshowMirrorWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:DesktopLyrics"
+        Title="DesktopLyrics Mirror"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="#111111"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ResizeMode="NoResize"
+        PreviewKeyDown="Window_PreviewKeyDown">
+    <Grid ClipToBounds="True">
+        <!-- Pictures only: lyrics live on exactly one screen (the main window) -->
+        <local:SlideshowBackground x:Name="SlideshowBg"/>
+        <TextBlock Text="沉浸轮播 · Esc 退出"
+                   IsHitTestVisible="False"
+                   Foreground="#80FFFFFF"
+                   FontSize="12"
+                   HorizontalAlignment="Right"
+                   VerticalAlignment="Bottom"
+                   Margin="0,0,24,18"/>
+    </Grid>
+</Window>

@@ -1,0 +1,231 @@
+<Window x:Class="DesktopLyrics.SettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="DesktopLyrics 设置"
+        Width="480"
+        SizeToContent="Height"
+        ResizeMode="NoResize"
+        WindowStartupLocation="CenterScreen"
+        Background="#1E1F22"
+        Foreground="#F2F3F5"
+        FontFamily="Microsoft YaHei">
+    <StackPanel Margin="20">
+        <TextBlock Text="沉浸图片轮播设置"
+                   FontSize="16"
+                   FontWeight="SemiBold"
+                   Margin="0,0,0,14"/>
+
+        <!-- Folder Picker -->
+        <TextBlock Text="图片文件夹" FontSize="12" Foreground="#B5BAC1" Margin="0,0,0,6"/>
+        <Grid Margin="0,0,0,4">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBox x:Name="FolderPathBox"
+                     IsReadOnly="True"
+                     Background="#2B2D31"
+                     Foreground="#F2F3F5"
+                     BorderBrush="#3F4147"
+                     Padding="8,6"
+                     VerticalContentAlignment="Center"/>
+            <Button Grid.Column="1"
+                    Content="选择文件夹..."
+                    Click="BrowseFolderBtn_Click"
+                    Margin="8,0,0,0"
+                    Padding="12,6"
+                    Background="#383A40"
+                    Foreground="White"
+                    BorderThickness="0"
+                    Cursor="Hand"/>
+        </Grid>
+        <TextBlock x:Name="ImageCountText"
+                   Text="未选择文件夹"
+                   FontSize="11"
+                   Foreground="#949BA4"
+                   Margin="0,0,0,14"/>
+
+        <!-- Effect & Order -->
+        <Grid Margin="0,0,0,12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="12"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <StackPanel Grid.Column="0">
+                <TextBlock Text="切换动效" FontSize="12" Foreground="#B5BAC1" Margin="0,0,0,6"/>
+                <ComboBox x:Name="EffectCombo"
+                          Padding="8,5"
+                          Background="#2B2D31"
+                          Foreground="#111111">
+                    <ComboBoxItem Content="Ken Burns（缩放平移 + 淡入淡出）" Tag="KenBurns"/>
+                    <ComboBoxItem Content="纯淡入淡出" Tag="Fade"/>
+                </ComboBox>
+            </StackPanel>
+            <StackPanel Grid.Column="2">
+                <TextBlock Text="播放顺序" FontSize="12" Foreground="#B5BAC1" Margin="0,0,0,6"/>
+                <ComboBox x:Name="OrderCombo"
+                          Padding="8,5"
+                          Background="#2B2D31"
+                          Foreground="#111111">
+                    <ComboBoxItem Content="随机播放" Tag="Shuffle"/>
+                    <ComboBoxItem Content="顺序播放" Tag="Sequential"/>
+                </ComboBox>
+            </StackPanel>
+        </Grid>
+
+        <!-- Image fit -->
+        <TextBlock Text="图片适配（显示器与图片比例不一致时）" FontSize="12" Foreground="#B5BAC1" Margin="0,0,0,6"/>
+        <ComboBox x:Name="FitCombo"
+                  Padding="8,5"
+                  Margin="0,0,0,12"
+                  Background="#2B2D31"
+                  Foreground="#111111">
+            <ComboBoxItem Content="智能（比例接近则等比填充，差异大则模糊背景完整显示）" Tag="Smart"/>
+            <ComboBoxItem Content="等比填充（铺满屏幕，超出部分裁剪）" Tag="Cover"/>
+            <ComboBoxItem Content="完整显示 + 模糊背景填充" Tag="BlurContain"/>
+            <ComboBoxItem Content="完整显示（留黑边）" Tag="Contain"/>
+            <ComboBoxItem Content="拉伸铺满（可能变形）" Tag="Stretch"/>
+        </ComboBox>
+
+        <!-- Interval & Duration -->
+        <Grid Margin="0,0,0,12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="12"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <StackPanel Grid.Column="0">
+                <TextBlock Text="切图间隔" FontSize="12" Foreground="#B5BAC1" Margin="0,0,0,6"/>
+                <ComboBox x:Name="IntervalCombo"
+                          Padding="8,5"
+                          Background="#2B2D31"
+                          Foreground="#111111">
+                    <ComboBoxItem Content="8 秒" Tag="8"/>
+                    <ComboBoxItem Content="12 秒" Tag="12"/>
+                    <ComboBoxItem Content="15 秒" Tag="15"/>
+                    <ComboBoxItem Content="20 秒" Tag="20"/>
+                    <ComboBoxItem Content="30 秒" Tag="30"/>
+                    <ComboBoxItem Content="60 秒" Tag="60"/>
+                </ComboBox>
+            </StackPanel>
+            <StackPanel Grid.Column="2">
+                <TextBlock Text="轮播总时长（到期自动退出）" FontSize="12" Foreground="#B5BAC1" Margin="0,0,0,6"/>
+                <ComboBox x:Name="DurationCombo"
+                          Padding="8,5"
+                          Background="#2B2D31"
+                          Foreground="#111111">
+                    <ComboBoxItem Content="15 分钟" Tag="15"/>
+                    <ComboBoxItem Content="30 分钟" Tag="30"/>
+                    <ComboBoxItem Content="1 小时（默认）" Tag="60"/>
+                    <ComboBoxItem Content="2 小时" Tag="120"/>
+                    <ComboBoxItem Content="3 小时" Tag="180"/>
+                    <ComboBoxItem Content="不限制" Tag="0"/>
+                </ComboBox>
+            </StackPanel>
+        </Grid>
+
+        <!-- Overlay Opacity -->
+        <StackPanel Margin="0,0,0,12">
+            <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                <TextBlock Text="暗色遮罩浓度：" FontSize="12" Foreground="#B5BAC1"/>
+                <TextBlock x:Name="OpacityLabel" Text="42%" FontSize="12" Foreground="#FF8A4C"/>
+            </StackPanel>
+            <Slider x:Name="OverlaySlider"
+                    Minimum="0.1"
+                    Maximum="0.85"
+                    TickFrequency="0.05"
+                    IsSnapToTickEnabled="True"
+                    VerticalAlignment="Center"
+                    ValueChanged="OverlaySlider_ValueChanged"/>
+        </StackPanel>
+
+        <CheckBox x:Name="PreventSleepCheck"
+                  Content="沉浸轮播期间保持屏幕常亮（防止自动息屏）"
+                  Foreground="#DBDEE1"
+                  Margin="0,2,0,6"/>
+        <CheckBox x:Name="ExitOnLockCheck"
+                  Content="系统锁屏时自动退出沉浸轮播"
+                  Foreground="#DBDEE1"
+                  Margin="0,0,0,6"/>
+        <CheckBox x:Name="EnableHotkeyCheck"
+                  Content="启用全局快捷键（Ctrl + Alt + L 锁定穿透 / 退出沉浸）"
+                  Foreground="#DBDEE1"
+                  Margin="0,0,0,12"/>
+
+        <!-- Screen Selection -->
+        <Grid Margin="0,0,0,6">
+            <TextBlock Text="显示屏幕（可多选，用于沉浸轮播）"
+                       FontSize="12"
+                       Foreground="#B5BAC1"
+                       VerticalAlignment="Center"/>
+            <Button Content="刷新屏幕"
+                    Click="RefreshScreensBtn_Click"
+                    HorizontalAlignment="Right"
+                    Padding="8,2"
+                    FontSize="11"
+                    Background="#383A40"
+                    Foreground="#DBDEE1"
+                    BorderThickness="0"
+                    Cursor="Hand"/>
+        </Grid>
+        <Border Background="#2B2D31"
+                BorderBrush="#3F4147"
+                BorderThickness="1"
+                CornerRadius="4"
+                Padding="8,6"
+                Margin="0,0,0,14"
+                MaxHeight="110">
+            <ScrollViewer VerticalScrollBarVisibility="Auto">
+                <StackPanel x:Name="ScreensPanel"/>
+            </ScrollViewer>
+        </Border>
+
+        <TextBlock Text="歌词显示在（歌词只显示一份，其余屏幕仅轮播图片）" FontSize="12" Foreground="#B5BAC1" Margin="0,0,0,6"/>
+        <ComboBox x:Name="LyricsScreenCombo"
+                  Padding="8,5"
+                  Margin="0,0,0,14"
+                  Background="#2B2D31"
+                  Foreground="#111111"/>
+
+        <!-- Action Buttons -->
+        <Grid>
+            <Button Content="重置位置与大小"
+                    Click="ResetLyricsPosBtn_Click"
+                    ToolTip="重置悬浮窗尺寸居中及沉浸歌词位置"
+                    HorizontalAlignment="Left"
+                    Padding="10,7"
+                    Background="#383A40"
+                    Foreground="#DBDEE1"
+                    BorderThickness="0"
+                    Cursor="Hand"/>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button Content="保存并进入沉浸轮播"
+                    Click="SaveAndStartBtn_Click"
+                    Padding="14,7"
+                    Background="#1DB954"
+                    Foreground="White"
+                    FontWeight="SemiBold"
+                    BorderThickness="0"
+                    Cursor="Hand"
+                    Margin="0,0,10,0"/>
+            <Button Content="保存"
+                    Click="SaveBtn_Click"
+                    Padding="16,7"
+                    Background="#FF6A33"
+                    Foreground="White"
+                    FontWeight="SemiBold"
+                    BorderThickness="0"
+                    Cursor="Hand"
+                    Margin="0,0,10,0"/>
+            <Button Content="取消"
+                    Click="CancelBtn_Click"
+                    Padding="14,7"
+                    Background="#383A40"
+                    Foreground="White"
+                    BorderThickness="0"
+                    Cursor="Hand"/>
+            </StackPanel>
+        </Grid>
+    </StackPanel>
+</Window>

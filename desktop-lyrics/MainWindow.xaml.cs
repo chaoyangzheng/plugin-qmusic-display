@@ -11,8 +11,11 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using Microsoft.Win32;
 using Windows.Media.Control;
 
 namespace DesktopLyrics;
@@ -50,6 +53,12 @@ public partial class MainWindow : Window
 
     [DllImport("user32.dll")]
     private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint SetThreadExecutionState(uint esFlags);
+
+    private const uint ES_CONTINUOUS = 0x80000000;
+    private const uint ES_DISPLAY_REQUIRED = 0x00000002;
 
     private record LyricLine(TimeSpan Time, string Text);
 
@@ -93,22 +102,54 @@ public partial class MainWindow : Window
     private const double BaseLyricActiveFontSize = 20.0;
     private System.Windows.Forms.NotifyIcon? _trayIcon;
     private System.Windows.Forms.ToolStripMenuItem? _clickThroughMenuItem;
+    private System.Windows.Forms.ToolStripMenuItem? _slideshowMenuItem;
     private HwndSource? _hwndSource;
+
+    private readonly AppSettings _settings;
+    private readonly List<SlideshowMirrorWindow> _mirrorWindows = new();
+    private readonly DispatcherTimer _slideshowDurationTimer = new();
+    private readonly DispatcherTimer _placementSaveTimer = new() { Interval = TimeSpan.FromMilliseconds(300) };
+    private List<string> _slideshowFiles = new();
+    private bool _isSlideshowMode;
+    private bool _isHotkeyRegistered;
+    private bool _isWindowPlacementReady;
+    private bool _isCtrlOverlayVisible;
+    private ScreenHelper.RECT _savedRect;
+    private bool _savedClickThrough;
+    private bool _savedDarkText;
+    private DateTime _headerHoverLeaveAt = DateTime.MinValue;
+    private bool _isDraggingSlideshowLyrics;
+    private System.Windows.Point _lyricsDragStartScreen;
+    private double _lyricsDragStartX;
+    private double _lyricsDragStartY;
 
     private static readonly Regex LrcRegex = new(@"\[(\d{2}):(\d{2})(?:\.(\d{2,3}))?\]", RegexOptions.Compiled);
 
     public MainWindow()
     {
         InitializeComponent();
+        _settings = AppSettings.Load();
+        _fontScale = Math.Clamp(_settings.FontScale, 0.7, 2.2);
+        _fontIndex = Math.Clamp(_settings.FontIndex, 0, BuiltInFonts.Length - 1);
+        _isDarkText = _settings.IsDarkText;
+
         _logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "desktop-lyrics.log");
         _http.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
 
+        SourceInitialized += (_, _) => RestoreWindowPlacement();
         Loaded += MainWindow_Loaded;
         Closed += MainWindow_Closed;
+        LocationChanged += (_, _) => SchedulePlacementSave();
+        SizeChanged += (_, _) => SchedulePlacementSave();
+        _placementSaveTimer.Tick += (_, _) =>
+        {
+            _placementSaveTimer.Stop();
+            SaveWindowPlacement();
+        };
         LyricScrollViewer.SizeChanged += (_, _) =>
         {
-            double topPad = Math.Max(20, LyricScrollViewer.ActualHeight * 0.18);
-            double bottomPad = Math.Max(120, LyricScrollViewer.ActualHeight * 0.65);
+            double topPad = Math.Clamp(LyricScrollViewer.ActualHeight * 0.15, 16, 72);
+            double bottomPad = Math.Max(120, LyricScrollViewer.ActualHeight * 0.55);
             LyricPanel.Margin = new Thickness(0, topPad, 0, bottomPad);
             UpdateTargetScrollOffset();
         };
@@ -136,12 +177,22 @@ public partial class MainWindow : Window
         var hwnd = new WindowInteropHelper(this).Handle;
         _hwndSource = HwndSource.FromHwnd(hwnd);
         _hwndSource?.AddHook(WndProc);
-        if (!RegisterHotKey(hwnd, HOTKEY_ID, MOD_CONTROL | MOD_ALT, VK_L))
-            Log("警告: 全局热键 Ctrl+Alt+L 注册失败（可能被其他程序占用）");
-        else
-            Log("全局热键 Ctrl+Alt+L 注册成功");
+        ApplyHotkeySetting();
+
+        _slideshowDurationTimer.Tick += (_, _) =>
+        {
+            _slideshowDurationTimer.Stop();
+            if (_isSlideshowMode)
+            {
+                Log("轮播总时长已到，自动退出沉浸模式");
+                ExitSlideshowMode();
+            }
+        };
+        SystemEvents.SessionSwitch += SystemEvents_SessionSwitch;
 
         InitTrayIcon();
+        _isWindowPlacementReady = true;
+        ApplySavedPreferences();
         SetClickThrough(_isClickThrough);
         await InitSmtcAsync();
         _timer.Start();
@@ -149,21 +200,77 @@ public partial class MainWindow : Window
 
     private void MainWindow_Closed(object? sender, EventArgs e)
     {
+        if (!_isSlideshowMode)
+            SaveWindowPlacement();
         _timer.Stop();
+        _slideshowDurationTimer.Stop();
+        SystemEvents.SessionSwitch -= SystemEvents_SessionSwitch;
+        SlideshowBg.Stop();
+        CloseMirrorWindows();
+        if (_isSlideshowMode)
+            SetThreadExecutionState(ES_CONTINUOUS);
         var hwnd = new WindowInteropHelper(this).Handle;
-        if (hwnd != IntPtr.Zero)
+        if (hwnd != IntPtr.Zero && _isHotkeyRegistered)
+        {
             UnregisterHotKey(hwnd, HOTKEY_ID);
+            _isHotkeyRegistered = false;
+        }
         _hwndSource?.RemoveHook(WndProc);
         _trayIcon?.Dispose();
         _http.Dispose();
         Log("=== DesktopLyrics 退出 ===");
     }
 
+    private void SystemEvents_SessionSwitch(object sender, SessionSwitchEventArgs e)
+    {
+        if (e.Reason == SessionSwitchReason.SessionLock && _settings.ExitSlideshowOnLock)
+        {
+            Dispatcher.InvokeAsync(() =>
+            {
+                if (_isSlideshowMode)
+                {
+                    Log("检测到系统锁屏，自动退出沉浸轮播模式");
+                    ExitSlideshowMode();
+                }
+            });
+        }
+    }
+
+    private void ApplyHotkeySetting()
+    {
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd == IntPtr.Zero) return;
+
+        if (_settings.EnableGlobalHotkey && !_isHotkeyRegistered)
+        {
+            if (RegisterHotKey(hwnd, HOTKEY_ID, MOD_CONTROL | MOD_ALT, VK_L))
+            {
+                _isHotkeyRegistered = true;
+                Log("全局热键 Ctrl+Alt+L 注册成功");
+            }
+            else
+            {
+                Log("警告: 全局热键 Ctrl+Alt+L 注册失败（可能被其他程序占用）");
+            }
+        }
+        else if (!_settings.EnableGlobalHotkey && _isHotkeyRegistered)
+        {
+            UnregisterHotKey(hwnd, HOTKEY_ID);
+            _isHotkeyRegistered = false;
+            Log("已关闭全局热键 Ctrl+Alt+L");
+        }
+    }
+
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
         if (msg == WM_HOTKEY && wParam.ToInt32() == HOTKEY_ID)
         {
-            SetClickThrough(!_isClickThrough);
+            // In immersive slideshow the window must stay interactive (controls, drag, exit),
+            // so the global hotkey acts as a global "exit immersive mode" instead of lock/unlock.
+            if (_isSlideshowMode)
+                ExitSlideshowMode();
+            else
+                SetClickThrough(!_isClickThrough);
             handled = true;
         }
         return IntPtr.Zero;
@@ -182,6 +289,12 @@ public partial class MainWindow : Window
         var themeItem = new System.Windows.Forms.ToolStripMenuItem("切换文字颜色（深色/浅色）");
         themeItem.Click += (_, _) => ToggleTheme();
 
+        _slideshowMenuItem = new System.Windows.Forms.ToolStripMenuItem("进入沉浸图片轮播");
+        _slideshowMenuItem.Click += (_, _) => ToggleSlideshowMode();
+
+        var settingsItem = new System.Windows.Forms.ToolStripMenuItem("设置...");
+        settingsItem.Click += (_, _) => OpenSettingsDialog();
+
         var logItem = new System.Windows.Forms.ToolStripMenuItem("打开运行日志");
         logItem.Click += (_, _) => OpenLogFile();
 
@@ -189,6 +302,8 @@ public partial class MainWindow : Window
         exitItem.Click += (_, _) => Close();
 
         menu.Items.Add(_clickThroughMenuItem);
+        menu.Items.Add(_slideshowMenuItem);
+        menu.Items.Add(settingsItem);
         menu.Items.Add(themeItem);
         menu.Items.Add(logItem);
         menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
@@ -205,6 +320,14 @@ public partial class MainWindow : Window
 
     private void SetClickThrough(bool enable)
     {
+        if (enable && _isSlideshowMode)
+        {
+            // Locking (WS_EX_TRANSPARENT) during slideshow would make the whole fullscreen window
+            // swallow no clicks at all (hover un-lock is disabled there) -> playback controls dead.
+            Log("沉浸轮播模式下不支持锁定穿透，已忽略");
+            return;
+        }
+
         _isClickThrough = enable;
         if (_clickThroughMenuItem != null)
             _clickThroughMenuItem.Checked = enable;
@@ -218,9 +341,9 @@ public partial class MainWindow : Window
 
     private void UpdateChromeVisibility()
     {
-        bool showChrome = !_isClickThrough && _isMouseOverWindow;
+        bool showChrome = !_isSlideshowMode && !_isClickThrough && _isMouseOverWindow;
         DragBorder.Visibility = showChrome ? Visibility.Visible : Visibility.Hidden;
-        ControlBar.Visibility = showChrome ? Visibility.Visible : Visibility.Hidden;
+        ControlBar.Visibility = showChrome ? Visibility.Visible : Visibility.Collapsed;
         BottomResizeThumb.Visibility = showChrome ? Visibility.Visible : Visibility.Hidden;
         RightResizeThumb.Visibility = showChrome ? Visibility.Visible : Visibility.Hidden;
     }
@@ -241,6 +364,69 @@ public partial class MainWindow : Window
     private void ToggleTheme()
     {
         _isDarkText = !_isDarkText;
+        _settings.IsDarkText = _isDarkText;
+        _settings.Save();
+        ApplyTextTheme();
+    }
+
+    private void RestoreWindowPlacement()
+    {
+        if (_settings.WindowWidth is >= 360 and <= 3840)
+            Width = _settings.WindowWidth.Value;
+        if (_settings.WindowHeight is >= 280 and <= 2160)
+            Height = _settings.WindowHeight.Value;
+
+        if (_settings.WindowLeft is double left && _settings.WindowTop is double top)
+        {
+            var source = PresentationSource.FromVisual(this);
+            double dpiX = source?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
+            double dpiY = source?.CompositionTarget?.TransformToDevice.M22 ?? 1.0;
+            var rect = new System.Drawing.Rectangle(
+                (int)(left * dpiX),
+                (int)(top * dpiY),
+                (int)(Width * dpiX),
+                (int)(Height * dpiY));
+
+            bool visibleOnAnyScreen = System.Windows.Forms.Screen.AllScreens.Any(s =>
+            {
+                var inter = System.Drawing.Rectangle.Intersect(s.WorkingArea, rect);
+                return inter.Width >= 80 && inter.Height >= 80;
+            });
+
+            if (visibleOnAnyScreen)
+            {
+                Left = left;
+                Top = top;
+            }
+        }
+    }
+
+    private void SchedulePlacementSave()
+    {
+        if (!_isWindowPlacementReady || _isSlideshowMode || WindowState != WindowState.Normal)
+            return;
+        _placementSaveTimer.Stop();
+        _placementSaveTimer.Start();
+    }
+
+    private void SaveWindowPlacement()
+    {
+        if (_isSlideshowMode || WindowState != WindowState.Normal) return;
+        _settings.WindowLeft = Math.Round(Left, 1);
+        _settings.WindowTop = Math.Round(Top, 1);
+        _settings.WindowWidth = Math.Round(Width, 1);
+        _settings.WindowHeight = Math.Round(Height, 1);
+        _settings.Save();
+    }
+
+    private void ApplySavedPreferences()
+    {
+        var (fontName, label) = BuiltInFonts[_fontIndex];
+        FontFamilyBtn.Content = $"字:{label}";
+        var ff = new System.Windows.Media.FontFamily(fontName);
+        TitleText.FontFamily = ff;
+        ArtistText.FontFamily = ff;
+        ApplyFontSizes();
         ApplyTextTheme();
     }
 
@@ -260,8 +446,115 @@ public partial class MainWindow : Window
 
     private void Window_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        if (!_isClickThrough && e.ButtonState == MouseButtonState.Pressed)
+        if (!_isSlideshowMode && !_isClickThrough && e.ButtonState == MouseButtonState.Pressed)
+        {
             DragMove();
+            SaveWindowPlacement();
+        }
+    }
+
+    private void LyricsHostGrid_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (!_isSlideshowMode || e.ButtonState != MouseButtonState.Pressed)
+            return;
+
+        if ((Keyboard.Modifiers & ModifierKeys.Control) == 0)
+            return;
+
+        _isDraggingSlideshowLyrics = true;
+        _lyricsDragStartScreen = PointToScreen(e.GetPosition(this));
+        _lyricsDragStartX = LyricsHostTrans.X;
+        _lyricsDragStartY = LyricsHostTrans.Y;
+        LyricsHostGrid.CaptureMouse();
+        e.Handled = true;
+    }
+
+    private void LyricsHostGrid_MouseMove(object sender, System.Windows.Input.MouseEventArgs e)
+    {
+        if (!_isDraggingSlideshowLyrics) return;
+
+        var cur = PointToScreen(e.GetPosition(this));
+        var source = PresentationSource.FromVisual(this);
+        double dpiX = source?.CompositionTarget?.TransformFromDevice.M11 ?? 1.0;
+        double dpiY = source?.CompositionTarget?.TransformFromDevice.M22 ?? 1.0;
+        LyricsHostTrans.X = _lyricsDragStartX + (cur.X - _lyricsDragStartScreen.X) * dpiX;
+        LyricsHostTrans.Y = _lyricsDragStartY + (cur.Y - _lyricsDragStartScreen.Y) * dpiY;
+    }
+
+    private void LyricsHostGrid_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (!_isDraggingSlideshowLyrics) return;
+
+        _isDraggingSlideshowLyrics = false;
+        LyricsHostGrid.ReleaseMouseCapture();
+        _settings.SlideshowLyricsOffsetX = LyricsHostTrans.X;
+        _settings.SlideshowLyricsOffsetY = LyricsHostTrans.Y;
+        _settings.Save();
+        e.Handled = true;
+    }
+
+    private void Window_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (_isSlideshowMode)
+        {
+            if (e.Key == Key.Escape)
+            {
+                ExitSlideshowMode();
+                e.Handled = true;
+                return;
+            }
+            UpdateSlideshowCtrlOverlay();
+        }
+    }
+
+    private void Window_PreviewKeyUp(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (_isSlideshowMode)
+            UpdateSlideshowCtrlOverlay();
+    }
+
+    private void UpdateSlideshowCtrlOverlay()
+    {
+        bool show = _isSlideshowMode && (Keyboard.Modifiers & ModifierKeys.Control) != 0;
+        if (show == _isCtrlOverlayVisible) return;
+        _isCtrlOverlayVisible = show;
+
+        var vis = show ? Visibility.Visible : Visibility.Collapsed;
+        LyricsGuideBorder.Visibility = vis;
+        LyricsRightResizeThumb.Visibility = vis;
+        LyricsBottomResizeThumb.Visibility = vis;
+        LyricsCornerResizeThumb.Visibility = vis;
+        LyricsHostGrid.Cursor = show ? System.Windows.Input.Cursors.SizeAll : null;
+    }
+
+    private void LyricsRightResizeThumb_DragDelta(object sender, DragDeltaEventArgs e)
+    {
+        if (!_isSlideshowMode) return;
+        double curW = double.IsNaN(LyricsHostGrid.Width) ? LyricsHostGrid.ActualWidth : LyricsHostGrid.Width;
+        LyricsHostGrid.Width = Math.Clamp(curW + e.HorizontalChange, 280, Math.Max(400, ActualWidth - 40));
+    }
+
+    private void LyricsBottomResizeThumb_DragDelta(object sender, DragDeltaEventArgs e)
+    {
+        if (!_isSlideshowMode) return;
+        double curH = double.IsNaN(LyricScrollViewer.Height) ? LyricScrollViewer.ActualHeight : LyricScrollViewer.Height;
+        double nextH = Math.Clamp(curH + e.VerticalChange, 160, Math.Max(240, ActualHeight - 120));
+        LyricScrollViewer.Height = nextH;
+        LyricScrollViewer.MaxHeight = nextH;
+    }
+
+    private void LyricsCornerResizeThumb_DragDelta(object sender, DragDeltaEventArgs e)
+    {
+        LyricsRightResizeThumb_DragDelta(sender, e);
+        LyricsBottomResizeThumb_DragDelta(sender, e);
+    }
+
+    private void LyricsResizeThumb_DragCompleted(object sender, DragCompletedEventArgs e)
+    {
+        if (!_isSlideshowMode) return;
+        _settings.SlideshowLyricsWidth = Math.Round(double.IsNaN(LyricsHostGrid.Width) ? LyricsHostGrid.ActualWidth : LyricsHostGrid.Width, 1);
+        _settings.SlideshowLyricsHeight = Math.Round(double.IsNaN(LyricScrollViewer.Height) ? LyricScrollViewer.ActualHeight : LyricScrollViewer.Height, 1);
+        _settings.Save();
     }
 
     private void BottomResizeThumb_DragDelta(object sender, DragDeltaEventArgs e)
@@ -274,11 +567,15 @@ public partial class MainWindow : Window
         Width = Math.Max(MinWidth, Width + e.HorizontalChange);
     }
 
+    private void ResizeThumb_DragCompleted(object sender, DragCompletedEventArgs e) => SaveWindowPlacement();
+
     private void LockBtn_Click(object sender, RoutedEventArgs e) => SetClickThrough(true);
     private void FontDownBtn_Click(object sender, RoutedEventArgs e) => AdjustFontScale(-0.1);
     private void FontUpBtn_Click(object sender, RoutedEventArgs e) => AdjustFontScale(0.1);
     private void FontFamilyBtn_Click(object sender, RoutedEventArgs e) => CycleFontFamily();
     private void ThemeBtn_Click(object sender, RoutedEventArgs e) => ToggleTheme();
+    private void SlideshowBtn_Click(object sender, RoutedEventArgs e) => ToggleSlideshowMode();
+    private void SettingsBtn_Click(object sender, RoutedEventArgs e) => OpenSettingsDialog();
     private void LogBtn_Click(object sender, RoutedEventArgs e) => OpenLogFile();
     private void CloseBtn_Click(object sender, RoutedEventArgs e) => Close();
 
@@ -294,6 +591,8 @@ public partial class MainWindow : Window
     private void AdjustFontScale(double delta)
     {
         _fontScale = Math.Clamp(Math.Round(_fontScale + delta, 2), 0.7, 2.2);
+        _settings.FontScale = _fontScale;
+        _settings.Save();
         ApplyFontSizes();
         Log($"字体缩放调整为: {_fontScale:F2}x");
     }
@@ -312,6 +611,8 @@ public partial class MainWindow : Window
     private void CycleFontFamily()
     {
         _fontIndex = (_fontIndex + 1) % BuiltInFonts.Length;
+        _settings.FontIndex = _fontIndex;
+        _settings.Save();
         var (fontName, label) = BuiltInFonts[_fontIndex];
         FontFamilyBtn.Content = $"字:{label}";
 
@@ -878,15 +1179,34 @@ public partial class MainWindow : Window
             var topLeft = HeaderHoverZone.PointToScreen(new System.Windows.Point(0, 0));
             var bottomRight = HeaderHoverZone.PointToScreen(new System.Windows.Point(HeaderHoverZone.ActualWidth, HeaderHoverZone.ActualHeight));
 
-            bool inside = pt.X >= topLeft.X - 16 && pt.X <= bottomRight.X + 16 &&
-                          pt.Y >= topLeft.Y - 8 && pt.Y <= bottomRight.Y + 4;
+            bool inside = pt.X >= topLeft.X - 40 && pt.X <= bottomRight.X + 40 &&
+                          pt.Y >= topLeft.Y - 20 && pt.Y <= bottomRight.Y + 14;
 
-            if (inside != _isHoveringHeader)
+            if (inside)
             {
-                _isHoveringHeader = inside;
-                MediaControlsPanel.Visibility = inside ? Visibility.Visible : Visibility.Hidden;
-                if (_isClickThrough)
-                    ApplyClickThroughStyle(!inside);
+                _headerHoverLeaveAt = DateTime.MinValue;
+                if (!_isHoveringHeader)
+                {
+                    _isHoveringHeader = true;
+                    MediaControlsPanel.Visibility = Visibility.Visible;
+                    if (_isClickThrough && !_isSlideshowMode)
+                        ApplyClickThroughStyle(false);
+                }
+            }
+            else if (_isHoveringHeader)
+            {
+                if (_headerHoverLeaveAt == DateTime.MinValue)
+                {
+                    _headerHoverLeaveAt = DateTime.UtcNow;
+                }
+                else if ((DateTime.UtcNow - _headerHoverLeaveAt).TotalMilliseconds >= 200)
+                {
+                    _isHoveringHeader = false;
+                    _headerHoverLeaveAt = DateTime.MinValue;
+                    MediaControlsPanel.Visibility = Visibility.Hidden;
+                    if (_isClickThrough && !_isSlideshowMode)
+                        ApplyClickThroughStyle(true);
+                }
             }
         }
         catch
@@ -898,6 +1218,8 @@ public partial class MainWindow : Window
     private void Timer_Tick(object? sender, EventArgs e)
     {
         UpdateHeaderHoverState();
+        if (_isSlideshowMode)
+            UpdateSlideshowCtrlOverlay();
 
         if (_lyrics.Count > 0)
         {
@@ -939,5 +1261,207 @@ public partial class MainWindow : Window
         {
             LyricScrollViewer.ScrollToVerticalOffset(currentOffset + diff * 0.22);
         }
+    }
+
+    private void OpenSettingsDialog()
+    {
+        var win = new SettingsWindow(_settings)
+        {
+            Owner = IsVisible ? this : null
+        };
+        if (win.ShowDialog() == true)
+        {
+            ApplyHotkeySetting();
+            if (win.ResetPlacementRequested && !_isSlideshowMode)
+            {
+                Width = 620;
+                Height = 640;
+                Left = (SystemParameters.PrimaryScreenWidth - Width) / 2;
+                Top = (SystemParameters.PrimaryScreenHeight - Height) / 2;
+            }
+            if (_isSlideshowMode)
+            {
+                LoadSlideshowFiles();
+                SlideshowBg.ApplySettings();
+                SlideshowBg.SetFiles(_slideshowFiles);
+                ApplySlideshowDurationTimer();
+                LyricsHostTrans.X = _settings.SlideshowLyricsOffsetX;
+                LyricsHostTrans.Y = _settings.SlideshowLyricsOffsetY;
+                LyricsHostGrid.Width = Math.Clamp(_settings.SlideshowLyricsWidth, 280, 1800);
+                double h = Math.Clamp(_settings.SlideshowLyricsHeight, 160, 1200);
+                LyricScrollViewer.Height = h;
+                LyricScrollViewer.MaxHeight = h;
+                foreach (var mirror in _mirrorWindows)
+                {
+                    mirror.ApplySettings();
+                    mirror.SetFiles(_slideshowFiles);
+                }
+                SetThreadExecutionState(_settings.PreventSleepInSlideshow ? ES_CONTINUOUS | ES_DISPLAY_REQUIRED : ES_CONTINUOUS);
+            }
+            else if (win.StartSlideshowRequested)
+            {
+                EnterSlideshowMode();
+            }
+        }
+    }
+
+    private void ToggleSlideshowMode()
+    {
+        if (_isSlideshowMode)
+            ExitSlideshowMode();
+        else
+            EnterSlideshowMode();
+    }
+
+    private void EnterSlideshowMode()
+    {
+        if (!LoadSlideshowFiles())
+        {
+            OpenSettingsDialog();
+            return;
+        }
+
+        _savedRect = ScreenHelper.GetRect(this);
+        _savedClickThrough = _isClickThrough;
+        _savedDarkText = _isDarkText;
+
+        _isSlideshowMode = true;
+        // The immersive window must always be interactive: drop any lock/click-through state while it is active
+        _isClickThrough = false;
+        _isHoveringHeader = false;
+        if (_clickThroughMenuItem != null)
+            _clickThroughMenuItem.Checked = false;
+        if (_slideshowMenuItem != null)
+            _slideshowMenuItem.Checked = true;
+
+        ApplyClickThroughStyle(false);
+        ResizeMode = ResizeMode.NoResize;
+        RootGrid.Margin = new Thickness(0);
+
+        var allScreens = System.Windows.Forms.Screen.AllScreens;
+        var targetScreens = (_settings.SelectedScreens is { Count: > 0 })
+            ? allScreens.Where(s => _settings.SelectedScreens.Contains(s.DeviceName)).ToList()
+            : new List<System.Windows.Forms.Screen>();
+        if (targetScreens.Count == 0)
+            targetScreens.Add(System.Windows.Forms.Screen.FromHandle(new WindowInteropHelper(this).Handle));
+
+        // Lyrics are shown exactly once: on the chosen lyrics screen (if it is selected), otherwise the first selected screen
+        var lyricsScreen = targetScreens.FirstOrDefault(s => s.DeviceName == _settings.LyricsScreen) ?? targetScreens[0];
+        ScreenHelper.PlaceOnScreen(this, lyricsScreen);
+
+        SlideshowLayer.Visibility = Visibility.Visible;
+        LyricsHostGrid.MaxWidth = 1800;
+        LyricsHostGrid.Width = Math.Clamp(_settings.SlideshowLyricsWidth, 280, 1800);
+        LyricsHostGrid.VerticalAlignment = VerticalAlignment.Center;
+        LyricsHostGrid.HorizontalAlignment = System.Windows.HorizontalAlignment.Center;
+        double savedH = Math.Clamp(_settings.SlideshowLyricsHeight, 160, 1200);
+        LyricScrollViewer.Height = savedH;
+        LyricScrollViewer.MaxHeight = savedH;
+        LyricsHostGrid.Margin = new Thickness(24);
+        LyricsHostGrid.Cursor = null;
+        UpdateSlideshowCtrlOverlay();
+        LyricsHostTrans.X = _settings.SlideshowLyricsOffsetX;
+        LyricsHostTrans.Y = _settings.SlideshowLyricsOffsetY;
+
+        // Force light text with dark shadow over dark-masked slideshow background
+        _isDarkText = false;
+        ApplyTextTheme();
+        UpdateChromeVisibility();
+
+        CloseMirrorWindows();
+        foreach (var screen in targetScreens.Where(s => s.DeviceName != lyricsScreen.DeviceName))
+        {
+            var mirror = new SlideshowMirrorWindow(screen, _settings, _slideshowFiles, ExitSlideshowMode);
+            _mirrorWindows.Add(mirror);
+            mirror.Show();
+        }
+
+        if (_settings.PreventSleepInSlideshow)
+            SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
+
+        SlideshowBg.Start(_settings, _slideshowFiles);
+        ApplySlideshowDurationTimer();
+        Focus();
+        Log($"进入沉浸图片轮播模式: 屏幕={targetScreens.Count}个(歌词在 {lyricsScreen.DeviceName} {lyricsScreen.Bounds.Width}x{lyricsScreen.Bounds.Height}), 图片={_slideshowFiles.Count}张, 动效={_settings.SlideshowEffect}, 适配={_settings.SlideshowFit}, 间隔={_settings.SlideshowIntervalSeconds}s, 总时长={(_settings.SlideshowDurationMinutes > 0 ? _settings.SlideshowDurationMinutes + "分钟" : "不限制")}");
+    }
+
+    private void ApplySlideshowDurationTimer()
+    {
+        _slideshowDurationTimer.Stop();
+        if (_settings.SlideshowDurationMinutes > 0)
+        {
+            _slideshowDurationTimer.Interval = TimeSpan.FromMinutes(_settings.SlideshowDurationMinutes);
+            _slideshowDurationTimer.Start();
+        }
+    }
+
+    private void CloseMirrorWindows()
+    {
+        foreach (var mirror in _mirrorWindows)
+        {
+            try { mirror.Close(); } catch { }
+        }
+        _mirrorWindows.Clear();
+    }
+
+    private void ExitSlideshowMode()
+    {
+        if (!_isSlideshowMode) return;
+
+        _slideshowDurationTimer.Stop();
+        SlideshowBg.Stop();
+        SetThreadExecutionState(ES_CONTINUOUS);
+        CloseMirrorWindows();
+
+        _isSlideshowMode = false;
+        UpdateSlideshowCtrlOverlay();
+        if (_slideshowMenuItem != null)
+            _slideshowMenuItem.Checked = false;
+
+        SlideshowLayer.Visibility = Visibility.Collapsed;
+
+        LyricsHostGrid.Width = double.NaN;
+        LyricsHostGrid.MaxWidth = double.PositiveInfinity;
+        LyricsHostGrid.VerticalAlignment = VerticalAlignment.Stretch;
+        LyricsHostGrid.HorizontalAlignment = System.Windows.HorizontalAlignment.Stretch;
+        LyricScrollViewer.Height = double.NaN;
+        LyricScrollViewer.MaxHeight = double.PositiveInfinity;
+        LyricsHostGrid.Margin = new Thickness(0);
+        LyricsHostGrid.Cursor = null;
+        LyricsHostTrans.X = 0;
+        LyricsHostTrans.Y = 0;
+
+        RootGrid.Margin = new Thickness(10);
+        ScreenHelper.PlaceExact(this, _savedRect.Left, _savedRect.Top, _savedRect.Width, _savedRect.Height);
+
+        _isDarkText = _savedDarkText;
+        ApplyTextTheme();
+        SetClickThrough(_savedClickThrough);
+        Log("退出沉浸图片轮播模式");
+    }
+
+    private bool LoadSlideshowFiles()
+    {
+        _slideshowFiles = new List<string>();
+
+        var folder = _settings.SlideshowFolder;
+        if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder))
+            return false;
+
+        string[] exts = [".jpg", ".jpeg", ".png", ".webp", ".bmp"];
+        try
+        {
+            _slideshowFiles = Directory.EnumerateFiles(folder, "*.*", SearchOption.AllDirectories)
+                .Where(f => exts.Contains(Path.GetExtension(f).ToLowerInvariant()))
+                .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+        catch (Exception ex)
+        {
+            Log($"扫描轮播图片目录失败: {ex.Message}");
+            return false;
+        }
+
+        return _slideshowFiles.Count > 0;
     }
 }
