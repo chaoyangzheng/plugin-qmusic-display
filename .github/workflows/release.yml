@@ -21,8 +21,11 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Build WPF version
-        run: dotnet build desktop-lyrics/DesktopLyrics.csproj -c Release
+      - name: Publish WPF framework-dependent single-file (win-x64)
+        run: dotnet publish desktop-lyrics/DesktopLyrics.csproj -c Release -r win-x64 -p:PublishSingleFile=true --self-contained false -p:DebugType=None -p:DebugSymbols=false -o publish-wpf-fdd
+
+      - name: Publish WPF self-contained single-file (win-x64)
+        run: dotnet publish desktop-lyrics/DesktopLyrics.csproj -c Release -r win-x64 -p:PublishSingleFile=true --self-contained true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None -p:DebugSymbols=false -o publish-wpf-sc
 
       - name: Publish NativeAOT version (win-x64)
         run: dotnet publish desktop-lyrics-native/DesktopLyricsNative.csproj -c Release -r win-x64
@@ -31,17 +34,28 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Copy-Item "publish-wpf-fdd/DesktopLyrics.exe" "release-assets/DesktopLyrics-WPF-win-x64.exe"
+          Copy-Item "publish-wpf-sc/DesktopLyrics.exe" "release-assets/DesktopLyrics-WPF-SelfContained-win-x64.exe"
           Copy-Item "desktop-lyrics-native/bin/Release/net10.0-windows10.0.19041.0/win-x64/publish/DesktopLyricsNative.exe" "release-assets/DesktopLyricsNative.exe"
           Compress-Archive -Path "release-assets/DesktopLyricsNative.exe" -DestinationPath "release-assets/DesktopLyricsNative-win-x64.zip"
 
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "${{ github.ref_name }}"
-          gh release create $tag `
-            "release-assets/DesktopLyricsNative.exe#DesktopLyricsNative.exe - Win64 单文件绿色版（推荐，免运行环境）" `
-            "release-assets/DesktopLyricsNative-win-x64.zip#DesktopLyricsNative-win-x64.zip - Win64 单文件压缩包" `
-            --title "$tag" `
-            --notes-file RELEASE_NOTES.md
+          $assets = @(
+            "release-assets/DesktopLyrics-WPF-win-x64.exe#DesktopLyrics-WPF-win-x64.exe - WPF 轻量单文件版（推荐，需 .NET 10 运行时）",
+            "release-assets/DesktopLyrics-WPF-SelfContained-win-x64.exe#DesktopLyrics-WPF-SelfContained-win-x64.exe - WPF 独立完整单文件版（免运行环境）",
+            "release-assets/DesktopLyricsNative.exe#DesktopLyricsNative.exe - NativeAOT 绿色单文件版（低内存，免运行环境）",
+            "release-assets/DesktopLyricsNative-win-x64.zip#DesktopLyricsNative-win-x64.zip - NativeAOT 单文件压缩包"
+          )
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release edit $tag --title "$tag" --notes-file RELEASE_NOTES.md
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag @assets --title "$tag" --notes-file RELEASE_NOTES.md
+          }
