@@ -217,9 +217,10 @@ internal sealed class SmtcLyricService : IDisposable
             var props = await _currentSession.TryGetMediaPropertiesAsync();
             var title = props.Title?.Trim() ?? string.Empty;
             var artist = props.Artist?.Trim() ?? string.Empty;
+            var album = props.AlbumTitle?.Trim() ?? string.Empty;
             var key = $"{title}|{artist}";
 
-            Log($"SMTC 媒体信息: Title='{title}', Artist='{artist}'");
+            Log($"SMTC 媒体信息: Title='{title}', Artist='{artist}', Album='{album}'");
             if (string.IsNullOrEmpty(title) || key == _currentTrackKey) return;
 
             lock (_lock)
@@ -231,9 +232,10 @@ internal sealed class SmtcLyricService : IDisposable
                 _statusMessage = "正在搜索歌词...";
             }
             SyncTimeline();
+            var durationSec = (int)Math.Round(_currentSession.GetTimelineProperties().EndTime.TotalSeconds);
             NotifyUi();
 
-            await LoadLyricsAsync(title, artist);
+            await LoadLyricsAsync(title, artist, album, durationSec);
         }
         catch (Exception ex)
         {
@@ -241,14 +243,14 @@ internal sealed class SmtcLyricService : IDisposable
         }
     }
 
-    private async Task LoadLyricsAsync(string title, string artist)
+    private async Task LoadLyricsAsync(string title, string artist, string album, int durationSec)
     {
         var cleanTitle = Regex.Replace(title, @"\s*[\(（].*?[\)）]", "").Trim();
         var cleanArtist = Regex.Replace(artist, @"[/、&]", " ").Trim();
 
         string? lrcText = TryReadLocalCache(title, cleanTitle, artist)
-                       ?? await FetchFromQqMusicAsync(cleanTitle, cleanArtist)
-                       ?? (string.IsNullOrEmpty(cleanArtist) ? null : await FetchFromQqMusicAsync(cleanTitle, string.Empty))
+                       ?? await FetchFromQqMusicAsync(title, cleanTitle, artist, cleanArtist, album, durationSec)
+                       ?? (string.IsNullOrEmpty(cleanArtist) ? null : await FetchFromQqMusicAsync(title, cleanTitle, artist, string.Empty, album, durationSec))
                        ?? await FetchFromLrcLibAsync(cleanTitle, cleanArtist)
                        ?? (string.IsNullOrEmpty(cleanArtist) ? null : await FetchFromLrcLibAsync(cleanTitle, string.Empty));
 
@@ -340,12 +342,12 @@ internal sealed class SmtcLyricService : IDisposable
         return null;
     }
 
-    private async Task<string?> FetchFromQqMusicAsync(string title, string artist)
+    private async Task<string?> FetchFromQqMusicAsync(string rawTitle, string cleanTitle, string rawArtist, string searchArtist, string album, int durationSec)
     {
         try
         {
-            var query = Uri.EscapeDataString($"{title} {artist}".Trim());
-            var searchUrl = $"https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w={query}&format=json&p=1&n=3";
+            var query = Uri.EscapeDataString($"{cleanTitle} {searchArtist}".Trim());
+            var searchUrl = $"https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w={query}&format=json&p=1&n=10";
 
             using var searchReq = new HttpRequestMessage(HttpMethod.Get, searchUrl);
             searchReq.Headers.Referrer = new Uri("https://y.qq.com/");
@@ -357,9 +359,22 @@ internal sealed class SmtcLyricService : IDisposable
             var list = doc.RootElement.GetProperty("data").GetProperty("song").GetProperty("list");
             if (list.GetArrayLength() == 0) return null;
 
-            var songMid = list[0].GetProperty("songmid").GetString();
-            var songName = list[0].GetProperty("songname").GetString();
-            Log($"QQ音乐匹配歌曲: {songName} (songmid={songMid})");
+            JsonElement bestItem = list[0];
+            int bestScore = int.MinValue;
+            foreach (var item in list.EnumerateArray())
+            {
+                int score = ScoreSongCandidate(item, rawTitle, cleanTitle, rawArtist, album, durationSec);
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestItem = item;
+                }
+            }
+
+            var songMid = bestItem.GetProperty("songmid").GetString();
+            var songName = bestItem.GetProperty("songname").GetString();
+            var interval = bestItem.TryGetProperty("interval", out var iv) ? iv.GetInt32() : 0;
+            Log($"QQ音乐匹配歌曲: {songName} (songmid={songMid}, 时长={interval}s, 得分={bestScore}, SMTC时长={durationSec}s)");
             if (string.IsNullOrEmpty(songMid)) return null;
 
             var lrcUrl = $"https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={songMid}&format=json&nobase64=0";
@@ -380,6 +395,66 @@ internal sealed class SmtcLyricService : IDisposable
             Log($"QQ音乐接口异常: {ex.Message}");
             return null;
         }
+    }
+
+    private static int ScoreSongCandidate(JsonElement item, string rawTitle, string cleanTitle, string rawArtist, string album, int durationSec)
+    {
+        int score = 0;
+        var songName = item.TryGetProperty("songname", out var sn) ? sn.GetString() ?? string.Empty : string.Empty;
+        var songClean = Regex.Replace(songName, @"\s*[\(（].*?[\)）]", "").Trim();
+
+        if (string.Equals(songName, rawTitle, StringComparison.OrdinalIgnoreCase))
+            score += 100;
+        else if (string.Equals(songClean, cleanTitle, StringComparison.OrdinalIgnoreCase))
+            score += 40;
+        else if (songName.Contains(cleanTitle, StringComparison.OrdinalIgnoreCase))
+            score += 10;
+        else
+            score -= 60;
+
+        string[] variantKeywords = ["DJ", "Remix", "Live", "伴奏", "翻唱", "铃声", "版"];
+        bool rawHasVariant = variantKeywords.Any(k => rawTitle.Contains(k, StringComparison.OrdinalIgnoreCase));
+        if (!rawHasVariant && variantKeywords.Any(k => songName.Contains(k, StringComparison.OrdinalIgnoreCase)))
+            score -= 70;
+
+        if (!string.IsNullOrEmpty(rawArtist) && item.TryGetProperty("singer", out var singers) && singers.ValueKind == JsonValueKind.Array)
+        {
+            var artistTokens = rawArtist.Split(['/', '、', '&', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            bool anySingerMatch = false;
+            foreach (var s in singers.EnumerateArray())
+            {
+                var name = s.TryGetProperty("name", out var n) ? n.GetString() ?? string.Empty : string.Empty;
+                if (artistTokens.Any(t => name.Contains(t, StringComparison.OrdinalIgnoreCase) || t.Contains(name, StringComparison.OrdinalIgnoreCase)))
+                {
+                    anySingerMatch = true;
+                    break;
+                }
+            }
+            score += anySingerMatch ? 60 : -50;
+        }
+
+        if (!string.IsNullOrEmpty(album) && item.TryGetProperty("albumname", out var an))
+        {
+            var albumName = an.GetString() ?? string.Empty;
+            if (string.Equals(albumName, album, StringComparison.OrdinalIgnoreCase))
+                score += 50;
+            else if (albumName.Contains(album, StringComparison.OrdinalIgnoreCase))
+                score += 20;
+        }
+
+        if (durationSec > 0 && item.TryGetProperty("interval", out var iv))
+        {
+            int interval = iv.GetInt32();
+            if (interval > 0)
+            {
+                int diff = Math.Abs(interval - durationSec);
+                if (diff <= 2) score += 80;
+                else if (diff <= 5) score += 40;
+                else if (diff > 15) score -= 50;
+            }
+        }
+
+        return score;
     }
 
     private async Task<string?> FetchFromLrcLibAsync(string title, string artist)
