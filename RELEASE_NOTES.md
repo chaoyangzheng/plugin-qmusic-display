@@ -1,5 +1,9 @@
 ## 变更说明（Changelog）
 
+### v0.1.1
+- 完善 Release 变更说明与打包文件说明文档，并在自动发布工作流中为各个构建产物附加用途说明标签。
+- 包含 `v0.1.0` 的全部功能与修复（SMTC 同步、本地 QRC 缓存解密与在线回退、WPF / NativeAOT 双实现）。
+
 ### v0.1.0（初始版本）
 - **SMTC 播放同步**：基于 Windows 原生 `GlobalSystemMediaTransportControlsSessionManager` 监听 QQ 音乐（兼容其他支持 SMTC 的播放器）播放状态与进度，采用“事件校准 + 本地高频插值”实现平滑滚动。
 - **多源歌词与版本自适应回退**：
