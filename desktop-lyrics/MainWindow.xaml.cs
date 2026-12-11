@@ -1,0 +1,868 @@
+using System.Diagnostics;
+using System.IO;
+using System.Net.Http;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Effects;
+using System.Windows.Threading;
+using Windows.Media.Control;
+
+namespace DesktopLyrics;
+
+public partial class MainWindow : Window
+{
+    private const int GWL_EXSTYLE = -20;
+    private const int WS_EX_TRANSPARENT = 0x00000020;
+    private const int WS_EX_TOOLWINDOW = 0x00000080;
+
+    private const int WM_HOTKEY = 0x0312;
+    private const int HOTKEY_ID = 9001;
+    private const uint MOD_ALT = 0x0001;
+    private const uint MOD_CONTROL = 0x0002;
+    private const uint VK_L = 0x4C;
+
+    [DllImport("user32.dll")]
+    private static extern int GetWindowLong(IntPtr hwnd, int index);
+
+    [DllImport("user32.dll")]
+    private static extern int SetWindowLong(IntPtr hwnd, int index, int newStyle);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT
+    {
+        public int X;
+        public int Y;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out POINT lpPoint);
+
+    [DllImport("user32.dll")]
+    private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+    [DllImport("user32.dll")]
+    private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+    private record LyricLine(TimeSpan Time, string Text);
+
+    private readonly HttpClient _http = new();
+    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(50) };
+    private readonly string _logPath;
+
+    private GlobalSystemMediaTransportControlsSessionManager? _smtcManager;
+    private GlobalSystemMediaTransportControlsSession? _currentSession;
+
+    private List<LyricLine> _lyrics = new();
+    private readonly List<TextBlock> _lyricBlocks = new();
+    private int _activeIndex = -1;
+    private double _targetScrollOffset;
+
+    private string _currentTrackKey = string.Empty;
+    private TimeSpan _basePosition = TimeSpan.Zero;
+    private DateTime _baseTimestamp = DateTime.UtcNow;
+    private bool _isPlaying;
+
+    // Start unlocked so user can drag position immediately, then click Lock or press Ctrl+Alt+L
+    private bool _isClickThrough = false;
+    private bool _isHoveringHeader = false;
+    private bool _isMouseOverWindow = true;
+    private bool _isDarkText = true;
+    private double _fontScale = 1.0;
+    private int _fontIndex = 0;
+    private static readonly (string Name, string Label)[] BuiltInFonts =
+    {
+        ("Microsoft YaHei", "雅黑"),
+        ("DengXian", "等线"),
+        ("KaiTi", "楷体"),
+        ("SimHei", "黑体"),
+        ("SimSun", "宋体"),
+        ("Microsoft YaHei UI", "雅黑UI")
+    };
+
+    private const double BaseTitleFontSize = 20.0;
+    private const double BaseArtistFontSize = 13.5;
+    private const double BaseLyricInactiveFontSize = 16.0;
+    private const double BaseLyricActiveFontSize = 20.0;
+    private System.Windows.Forms.NotifyIcon? _trayIcon;
+    private System.Windows.Forms.ToolStripMenuItem? _clickThroughMenuItem;
+    private HwndSource? _hwndSource;
+
+    private static readonly Regex LrcRegex = new(@"\[(\d{2}):(\d{2})(?:\.(\d{2,3}))?\]", RegexOptions.Compiled);
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        _logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "desktop-lyrics.log");
+        _http.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
+
+        Loaded += MainWindow_Loaded;
+        Closed += MainWindow_Closed;
+        LyricScrollViewer.SizeChanged += (_, _) =>
+        {
+            double topPad = Math.Max(20, LyricScrollViewer.ActualHeight * 0.18);
+            double bottomPad = Math.Max(120, LyricScrollViewer.ActualHeight * 0.65);
+            LyricPanel.Margin = new Thickness(0, topPad, 0, bottomPad);
+            UpdateTargetScrollOffset();
+        };
+        _timer.Tick += Timer_Tick;
+    }
+
+    private void Log(string message)
+    {
+        try
+        {
+            var line = $"[{DateTime.Now:HH:mm:ss.fff}] {message}";
+            File.AppendAllText(_logPath, line + Environment.NewLine, Encoding.UTF8);
+        }
+        catch
+        {
+            // Ignore log write errors
+        }
+    }
+
+    private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
+    {
+        Log("=== DesktopLyrics 启动 ===");
+        Log($"日志文件: {_logPath}");
+
+        var hwnd = new WindowInteropHelper(this).Handle;
+        _hwndSource = HwndSource.FromHwnd(hwnd);
+        _hwndSource?.AddHook(WndProc);
+        if (!RegisterHotKey(hwnd, HOTKEY_ID, MOD_CONTROL | MOD_ALT, VK_L))
+            Log("警告: 全局热键 Ctrl+Alt+L 注册失败（可能被其他程序占用）");
+        else
+            Log("全局热键 Ctrl+Alt+L 注册成功");
+
+        InitTrayIcon();
+        SetClickThrough(_isClickThrough);
+        await InitSmtcAsync();
+        _timer.Start();
+    }
+
+    private void MainWindow_Closed(object? sender, EventArgs e)
+    {
+        _timer.Stop();
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd != IntPtr.Zero)
+            UnregisterHotKey(hwnd, HOTKEY_ID);
+        _hwndSource?.RemoveHook(WndProc);
+        _trayIcon?.Dispose();
+        _http.Dispose();
+        Log("=== DesktopLyrics 退出 ===");
+    }
+
+    private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == WM_HOTKEY && wParam.ToInt32() == HOTKEY_ID)
+        {
+            SetClickThrough(!_isClickThrough);
+            handled = true;
+        }
+        return IntPtr.Zero;
+    }
+
+    private void InitTrayIcon()
+    {
+        var menu = new System.Windows.Forms.ContextMenuStrip();
+
+        _clickThroughMenuItem = new System.Windows.Forms.ToolStripMenuItem("锁定位置（鼠标穿透 Ctrl+Alt+L）")
+        {
+            Checked = _isClickThrough
+        };
+        _clickThroughMenuItem.Click += (_, _) => SetClickThrough(!_isClickThrough);
+
+        var themeItem = new System.Windows.Forms.ToolStripMenuItem("切换文字颜色（深色/浅色）");
+        themeItem.Click += (_, _) => ToggleTheme();
+
+        var logItem = new System.Windows.Forms.ToolStripMenuItem("打开运行日志");
+        logItem.Click += (_, _) => OpenLogFile();
+
+        var exitItem = new System.Windows.Forms.ToolStripMenuItem("退出");
+        exitItem.Click += (_, _) => Close();
+
+        menu.Items.Add(_clickThroughMenuItem);
+        menu.Items.Add(themeItem);
+        menu.Items.Add(logItem);
+        menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
+        menu.Items.Add(exitItem);
+
+        _trayIcon = new System.Windows.Forms.NotifyIcon
+        {
+            Icon = System.Drawing.SystemIcons.Application,
+            Text = "桌面歌词 (Ctrl+Alt+L 锁定/解锁)",
+            ContextMenuStrip = menu,
+            Visible = true
+        };
+    }
+
+    private void SetClickThrough(bool enable)
+    {
+        _isClickThrough = enable;
+        if (_clickThroughMenuItem != null)
+            _clickThroughMenuItem.Checked = enable;
+
+        ApplyClickThroughStyle(enable && !_isHoveringHeader);
+
+        UpdateChromeVisibility();
+        ResizeMode = enable ? ResizeMode.NoResize : ResizeMode.CanResizeWithGrip;
+        Log($"鼠标穿透状态切换为: {enable}");
+    }
+
+    private void UpdateChromeVisibility()
+    {
+        bool showChrome = !_isClickThrough && _isMouseOverWindow;
+        DragBorder.Visibility = showChrome ? Visibility.Visible : Visibility.Hidden;
+        ControlBar.Visibility = showChrome ? Visibility.Visible : Visibility.Hidden;
+        BottomResizeThumb.Visibility = showChrome ? Visibility.Visible : Visibility.Hidden;
+        RightResizeThumb.Visibility = showChrome ? Visibility.Visible : Visibility.Hidden;
+    }
+
+    private void ApplyClickThroughStyle(bool transparent)
+    {
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd == IntPtr.Zero) return;
+
+        int exStyle = GetWindowLong(hwnd, GWL_EXSTYLE) | WS_EX_TOOLWINDOW;
+        if (transparent)
+            exStyle |= WS_EX_TRANSPARENT;
+        else
+            exStyle &= ~WS_EX_TRANSPARENT;
+        SetWindowLong(hwnd, GWL_EXSTYLE, exStyle);
+    }
+
+    private void ToggleTheme()
+    {
+        _isDarkText = !_isDarkText;
+        ApplyTextTheme();
+    }
+
+    private void OpenLogFile()
+    {
+        try
+        {
+            if (!File.Exists(_logPath))
+                File.WriteAllText(_logPath, string.Empty);
+            Process.Start(new ProcessStartInfo("notepad.exe", _logPath) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            Log($"打开日志失败: {ex.Message}");
+        }
+    }
+
+    private void Window_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (!_isClickThrough && e.ButtonState == MouseButtonState.Pressed)
+            DragMove();
+    }
+
+    private void BottomResizeThumb_DragDelta(object sender, DragDeltaEventArgs e)
+    {
+        Height = Math.Max(MinHeight, Height + e.VerticalChange);
+    }
+
+    private void RightResizeThumb_DragDelta(object sender, DragDeltaEventArgs e)
+    {
+        Width = Math.Max(MinWidth, Width + e.HorizontalChange);
+    }
+
+    private void LockBtn_Click(object sender, RoutedEventArgs e) => SetClickThrough(true);
+    private void FontDownBtn_Click(object sender, RoutedEventArgs e) => AdjustFontScale(-0.1);
+    private void FontUpBtn_Click(object sender, RoutedEventArgs e) => AdjustFontScale(0.1);
+    private void FontFamilyBtn_Click(object sender, RoutedEventArgs e) => CycleFontFamily();
+    private void ThemeBtn_Click(object sender, RoutedEventArgs e) => ToggleTheme();
+    private void LogBtn_Click(object sender, RoutedEventArgs e) => OpenLogFile();
+    private void CloseBtn_Click(object sender, RoutedEventArgs e) => Close();
+
+    private void Window_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (!_isClickThrough)
+        {
+            AdjustFontScale(e.Delta > 0 ? 0.08 : -0.08);
+            e.Handled = true;
+        }
+    }
+
+    private void AdjustFontScale(double delta)
+    {
+        _fontScale = Math.Clamp(Math.Round(_fontScale + delta, 2), 0.7, 2.2);
+        ApplyFontSizes();
+        Log($"字体缩放调整为: {_fontScale:F2}x");
+    }
+
+    private void UpdateTargetScrollOffset()
+    {
+        if (_activeIndex < 0 || _activeIndex >= _lyricBlocks.Count) return;
+
+        var activeBlock = _lyricBlocks[_activeIndex];
+        var transform = activeBlock.TransformToAncestor(LyricPanel);
+        var pos = transform.Transform(new System.Windows.Point(0, 0));
+        double yInScrollViewer = LyricPanel.Margin.Top + pos.Y;
+        _targetScrollOffset = Math.Max(0, yInScrollViewer - (LyricScrollViewer.ActualHeight * 0.30) + (activeBlock.ActualHeight / 2));
+    }
+
+    private void CycleFontFamily()
+    {
+        _fontIndex = (_fontIndex + 1) % BuiltInFonts.Length;
+        var (fontName, label) = BuiltInFonts[_fontIndex];
+        FontFamilyBtn.Content = $"字:{label}";
+
+        var ff = new System.Windows.Media.FontFamily(fontName);
+        TitleText.FontFamily = ff;
+        ArtistText.FontFamily = ff;
+        foreach (var tb in _lyricBlocks)
+            tb.FontFamily = ff;
+
+        ApplyFontSizes();
+        Log($"切换字体为: {fontName}");
+    }
+
+    private void ApplyFontSizes()
+    {
+        TitleText.FontSize = BaseTitleFontSize * _fontScale;
+        ArtistText.FontSize = BaseArtistFontSize * _fontScale;
+
+        for (int i = 0; i < _lyricBlocks.Count; i++)
+        {
+            bool isActive = i == _activeIndex;
+            _lyricBlocks[i].FontSize = (isActive ? BaseLyricActiveFontSize : BaseLyricInactiveFontSize) * _fontScale;
+        }
+
+        if (_activeIndex >= 0 && _activeIndex < _lyricBlocks.Count)
+        {
+            Dispatcher.InvokeAsync(UpdateTargetScrollOffset, DispatcherPriority.Loaded);
+        }
+    }
+
+    private async void PrevBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_currentSession != null)
+        {
+            Log("点击: 上一曲");
+            await _currentSession.TrySkipPreviousAsync();
+        }
+    }
+
+    private async void PlayPauseBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_currentSession != null)
+        {
+            Log("点击: 播放/暂停");
+            await _currentSession.TryTogglePlayPauseAsync();
+        }
+    }
+
+    private async void NextBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_currentSession != null)
+        {
+            Log("点击: 下一曲");
+            await _currentSession.TrySkipNextAsync();
+        }
+    }
+
+    private async Task InitSmtcAsync()
+    {
+        try
+        {
+            _smtcManager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
+            _smtcManager.SessionsChanged += (_, _) => Dispatcher.InvokeAsync(AttachBestSessionAsync);
+            _smtcManager.CurrentSessionChanged += (_, _) => Dispatcher.InvokeAsync(AttachBestSessionAsync);
+            await AttachBestSessionAsync();
+        }
+        catch (Exception ex)
+        {
+            Log($"SMTC 初始化失败: {ex}");
+            TitleText.Text = "SMTC 初始化失败";
+            ArtistText.Text = ex.Message;
+        }
+    }
+
+    private async Task AttachBestSessionAsync()
+    {
+        if (_smtcManager == null) return;
+
+        var sessions = _smtcManager.GetSessions();
+        Log($"检测到 {sessions.Count} 个 SMTC 会话: {string.Join(", ", sessions.Select(s => s.SourceAppUserModelId))}");
+
+        var session = sessions.FirstOrDefault(s =>
+            s.SourceAppUserModelId.Contains("QQMusic", StringComparison.OrdinalIgnoreCase))
+            ?? _smtcManager.GetCurrentSession();
+
+        if (_currentSession != null && _currentSession != session)
+        {
+            _currentSession.MediaPropertiesChanged -= Session_MediaPropertiesChanged;
+            _currentSession.PlaybackInfoChanged -= Session_PlaybackInfoChanged;
+            _currentSession.TimelinePropertiesChanged -= Session_TimelinePropertiesChanged;
+        }
+
+        _currentSession = session;
+        if (_currentSession == null)
+        {
+            TitleText.Text = "等待播放音乐...";
+            ArtistText.Text = "打开 QQ音乐 即可自动同步";
+            _isPlaying = false;
+            return;
+        }
+
+        Log($"绑定会话: {_currentSession.SourceAppUserModelId}");
+        _currentSession.MediaPropertiesChanged += Session_MediaPropertiesChanged;
+        _currentSession.PlaybackInfoChanged += Session_PlaybackInfoChanged;
+        _currentSession.TimelinePropertiesChanged += Session_TimelinePropertiesChanged;
+
+        SyncPlaybackState();
+        await SyncMediaPropertiesAsync();
+    }
+
+    private void Session_MediaPropertiesChanged(GlobalSystemMediaTransportControlsSession sender, MediaPropertiesChangedEventArgs args)
+        => Dispatcher.InvokeAsync(SyncMediaPropertiesAsync);
+
+    private void Session_PlaybackInfoChanged(GlobalSystemMediaTransportControlsSession sender, PlaybackInfoChangedEventArgs args)
+        => Dispatcher.InvokeAsync(SyncPlaybackState);
+
+    private void Session_TimelinePropertiesChanged(GlobalSystemMediaTransportControlsSession sender, TimelinePropertiesChangedEventArgs args)
+        => Dispatcher.InvokeAsync(SyncTimeline);
+
+    private void SyncPlaybackState()
+    {
+        if (_currentSession == null) return;
+        var info = _currentSession.GetPlaybackInfo();
+        _isPlaying = info.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+        PlayPauseBtn.Content = _isPlaying ? "⏸" : "▶";
+        SyncTimeline();
+    }
+
+    private void SyncTimeline()
+    {
+        if (_currentSession == null) return;
+        var timeline = _currentSession.GetTimelineProperties();
+        _basePosition = timeline.Position;
+        _baseTimestamp = DateTime.UtcNow;
+    }
+
+    private async Task SyncMediaPropertiesAsync()
+    {
+        if (_currentSession == null) return;
+        try
+        {
+            var props = await _currentSession.TryGetMediaPropertiesAsync();
+            var title = props.Title?.Trim() ?? string.Empty;
+            var artist = props.Artist?.Trim() ?? string.Empty;
+            var key = $"{title}|{artist}";
+
+            Log($"SMTC 媒体信息: Title='{title}', Artist='{artist}', Album='{props.AlbumTitle}'");
+            if (string.IsNullOrEmpty(title) || key == _currentTrackKey) return;
+            _currentTrackKey = key;
+
+            TitleText.Text = title;
+            ArtistText.Text = string.IsNullOrEmpty(artist) ? "未知歌手" : artist;
+            SyncTimeline();
+
+            await LoadLyricsAsync(title, artist);
+        }
+        catch (Exception ex)
+        {
+            Log($"读取 SMTC 媒体信息异常: {ex.Message}");
+        }
+    }
+
+    private async Task LoadLyricsAsync(string title, string artist)
+    {
+        SetPlaceholderLyrics("正在搜索歌词...");
+
+        var cleanTitle = Regex.Replace(title, @"\s*[\(（].*?[\)）]", "").Trim();
+        var cleanArtist = Regex.Replace(artist, @"[/、&]", " ").Trim();
+
+        string? lrcText = TryReadLocalCache(title, cleanTitle, artist)
+                       ?? await FetchFromQqMusicAsync(cleanTitle, cleanArtist)
+                       ?? (string.IsNullOrEmpty(cleanArtist) ? null : await FetchFromQqMusicAsync(cleanTitle, string.Empty))
+                       ?? await FetchFromLrcLibAsync(cleanTitle, cleanArtist)
+                       ?? (string.IsNullOrEmpty(cleanArtist) ? null : await FetchFromLrcLibAsync(cleanTitle, string.Empty));
+
+        if (string.IsNullOrWhiteSpace(lrcText))
+        {
+            Log($"未找到任何歌词: '{title}' - '{artist}'");
+            SetPlaceholderLyrics("暂无歌词（可点击上方“📄 日志”排查）");
+            return;
+        }
+
+        var parsed = ParseLrc(lrcText);
+        Log($"歌词解析完成: 共 {parsed.Count} 行");
+        if (parsed.Count == 0)
+        {
+            SetPlaceholderLyrics("纯音乐 / 无同步歌词");
+            return;
+        }
+
+        _lyrics = parsed;
+        _activeIndex = -1;
+        RenderLyricLines();
+    }
+
+    private string? TryReadLocalCache(string title, string cleanTitle, string artist)
+    {
+        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        var candidateDirs = new[]
+        {
+            Path.Combine(appData, "Tencent", "QQMusic", "QQMusicCache", "QQMusicLyricNew"),
+            Path.Combine(appData, "Tencent", "QQMusic", "QQMusicCache", "QQMusicLyric"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyMusic), "QQMusic"),
+            @"C:\QQMusicCache\QQMusicLyricNew",
+            @"D:\QQMusicCache\QQMusicLyricNew",
+            @"E:\QQMusicCache\QQMusicLyricNew"
+        };
+
+        var primaryArtist = artist.Split(new[] { '/', '、', '&' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim() ?? string.Empty;
+
+        foreach (var dir in candidateDirs)
+        {
+            if (!Directory.Exists(dir)) continue;
+            try
+            {
+                var qrcMatches = Directory.EnumerateFiles(dir, "*.qrc", SearchOption.AllDirectories)
+                    .Where(f =>
+                    {
+                        var name = Path.GetFileNameWithoutExtension(f);
+                        return name.Contains(title, StringComparison.OrdinalIgnoreCase) ||
+                               (!string.IsNullOrEmpty(cleanTitle) && name.Contains(cleanTitle, StringComparison.OrdinalIgnoreCase));
+                    })
+                    .OrderByDescending(f => !string.IsNullOrEmpty(primaryArtist) && Path.GetFileNameWithoutExtension(f).Contains(primaryArtist, StringComparison.OrdinalIgnoreCase))
+                    .ThenByDescending(File.GetLastWriteTimeUtc);
+
+                foreach (var qrcFile in qrcMatches)
+                {
+                    try
+                    {
+                        var decrypted = QrcDecrypter.DecryptQrcFileToLrc(qrcFile);
+                        if (!string.IsNullOrWhiteSpace(decrypted))
+                        {
+                            Log($"命中本地 QRC 缓存: {qrcFile}");
+                            return decrypted;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log($"本地 QRC 解密失败（可能格式已更新，自动回退在线接口）: {qrcFile} -> {ex.Message}");
+                    }
+                }
+
+                var lrcFiles = Directory.EnumerateFiles(dir, "*.lrc", SearchOption.AllDirectories);
+                foreach (var file in lrcFiles)
+                {
+                    var name = Path.GetFileNameWithoutExtension(file);
+                    if (name.Contains(title, StringComparison.OrdinalIgnoreCase) ||
+                        (!string.IsNullOrEmpty(cleanTitle) && name.Contains(cleanTitle, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        Log($"命中本地 LRC 缓存: {file}");
+                        return File.ReadAllText(file, Encoding.UTF8);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"扫描本地目录 {dir} 失败: {ex.Message}");
+            }
+        }
+        return null;
+    }
+
+    private async Task<string?> FetchFromQqMusicAsync(string title, string artist)
+    {
+        try
+        {
+            var query = Uri.EscapeDataString($"{title} {artist}".Trim());
+            var searchUrl = $"https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w={query}&format=json&p=1&n=3";
+            Log($"请求 QQ音乐搜索: {searchUrl}");
+
+            using var searchReq = new HttpRequestMessage(HttpMethod.Get, searchUrl);
+            searchReq.Headers.Referrer = new Uri("https://y.qq.com/");
+
+            using var searchResp = await _http.SendAsync(searchReq);
+            var searchBody = await searchResp.Content.ReadAsStringAsync();
+            Log($"QQ音乐搜索状态: {(int)searchResp.StatusCode}, 长度: {searchBody.Length}");
+            if (!searchResp.IsSuccessStatusCode) return null;
+
+            using var doc = JsonDocument.Parse(ExtractJson(searchBody));
+            var list = doc.RootElement.GetProperty("data").GetProperty("song").GetProperty("list");
+            if (list.GetArrayLength() == 0)
+            {
+                Log("QQ音乐搜索结果为空");
+                return null;
+            }
+
+            var songMid = list[0].GetProperty("songmid").GetString();
+            var songName = list[0].GetProperty("songname").GetString();
+            Log($"QQ音乐匹配歌曲: {songName} (songmid={songMid})");
+            if (string.IsNullOrEmpty(songMid)) return null;
+
+            var lrcUrl = $"https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={songMid}&format=json&nobase64=0";
+            using var lrcReq = new HttpRequestMessage(HttpMethod.Get, lrcUrl);
+            lrcReq.Headers.Referrer = new Uri("https://y.qq.com/portal/player.html");
+
+            using var lrcResp = await _http.SendAsync(lrcReq);
+            var lrcBody = await lrcResp.Content.ReadAsStringAsync();
+            Log($"QQ音乐歌词接口状态: {(int)lrcResp.StatusCode}, 长度: {lrcBody.Length}");
+            if (!lrcResp.IsSuccessStatusCode) return null;
+
+            using var lrcDoc = JsonDocument.Parse(ExtractJson(lrcBody));
+            if (!lrcDoc.RootElement.TryGetProperty("lyric", out var lyricProp))
+            {
+                Log($"QQ音乐歌词响应无 lyric 字段: {lrcBody[..Math.Min(200, lrcBody.Length)]}");
+                return null;
+            }
+
+            var base64 = lyricProp.GetString();
+            if (string.IsNullOrEmpty(base64)) return null;
+
+            return Encoding.UTF8.GetString(Convert.FromBase64String(base64));
+        }
+        catch (Exception ex)
+        {
+            Log($"QQ音乐接口异常: {ex.Message}");
+            return null;
+        }
+    }
+
+    private async Task<string?> FetchFromLrcLibAsync(string title, string artist)
+    {
+        try
+        {
+            var query = Uri.EscapeDataString($"{title} {artist}".Trim());
+            var url = $"https://lrclib.net/api/search?q={query}";
+            Log($"请求 LRCLIB: {url}");
+            var json = await _http.GetStringAsync(url);
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.GetArrayLength() == 0)
+            {
+                Log("LRCLIB 搜索结果为空");
+                return null;
+            }
+
+            foreach (var item in doc.RootElement.EnumerateArray())
+            {
+                if (item.TryGetProperty("syncedLyrics", out var synced) && synced.ValueKind == JsonValueKind.String)
+                {
+                    Log("LRCLIB 命中同步歌词");
+                    return synced.GetString();
+                }
+            }
+            return null;
+        }
+        catch (Exception ex)
+        {
+            Log($"LRCLIB 异常: {ex.Message}");
+            return null;
+        }
+    }
+
+    private static string ExtractJson(string raw)
+    {
+        raw = raw.Trim();
+        if (raw.StartsWith('{') || raw.StartsWith('[')) return raw;
+        int start = raw.IndexOf('{');
+        int end = raw.LastIndexOf('}');
+        return (start >= 0 && end > start) ? raw[start..(end + 1)] : raw;
+    }
+
+    private static List<LyricLine> ParseLrc(string rawLrc)
+    {
+        var result = new List<LyricLine>();
+        foreach (var rawLine in rawLrc.Split('\n'))
+        {
+            var matches = LrcRegex.Matches(rawLine.Trim());
+            if (matches.Count == 0) continue;
+
+            var text = LrcRegex.Replace(rawLine.Trim(), string.Empty).Trim();
+            if (string.IsNullOrEmpty(text)) continue;
+
+            foreach (Match m in matches)
+            {
+                int min = int.Parse(m.Groups[1].Value);
+                int sec = int.Parse(m.Groups[2].Value);
+                int ms = 0;
+                if (m.Groups[3].Success)
+                {
+                    var frac = m.Groups[3].Value;
+                    ms = frac.Length == 2 ? int.Parse(frac) * 10 : int.Parse(frac);
+                }
+                result.Add(new LyricLine(new TimeSpan(0, 0, min, sec, ms), text));
+            }
+        }
+        return result.OrderBy(l => l.Time).ToList();
+    }
+
+    private void SetPlaceholderLyrics(string message)
+    {
+        _lyrics.Clear();
+        _activeIndex = -1;
+        _lyricBlocks.Clear();
+        LyricPanel.Children.Clear();
+
+        var tb = CreateLyricTextBlock(message, isActive: false);
+        _lyricBlocks.Add(tb);
+        LyricPanel.Children.Add(tb);
+    }
+
+    private void RenderLyricLines()
+    {
+        _lyricBlocks.Clear();
+        LyricPanel.Children.Clear();
+
+        foreach (var line in _lyrics)
+        {
+            var tb = CreateLyricTextBlock(line.Text, isActive: false);
+            _lyricBlocks.Add(tb);
+            LyricPanel.Children.Add(tb);
+        }
+        ApplyTextTheme();
+    }
+
+    private TextBlock CreateLyricTextBlock(string text, bool isActive)
+    {
+        return new TextBlock
+        {
+            Text = text,
+            FontFamily = new System.Windows.Media.FontFamily(BuiltInFonts[_fontIndex].Name),
+            FontSize = (isActive ? BaseLyricActiveFontSize : BaseLyricInactiveFontSize) * _fontScale,
+            FontWeight = isActive ? FontWeights.SemiBold : FontWeights.Normal,
+            TextAlignment = TextAlignment.Center,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 6, 0, 6),
+            Foreground = GetLineBrush(isActive),
+            Effect = CreateShadowEffect()
+        };
+    }
+
+    private System.Windows.Media.Brush GetLineBrush(bool isActive)
+    {
+        if (isActive)
+            return new SolidColorBrush(System.Windows.Media.Color.FromRgb(255, 106, 51));
+
+        return _isDarkText
+            ? new SolidColorBrush(System.Windows.Media.Color.FromRgb(65, 65, 65))
+            : new SolidColorBrush(System.Windows.Media.Color.FromRgb(235, 235, 235));
+    }
+
+    private DropShadowEffect CreateShadowEffect()
+    {
+        return new DropShadowEffect
+        {
+            Color = _isDarkText ? Colors.White : Colors.Black,
+            BlurRadius = 5,
+            ShadowDepth = 0,
+            Opacity = 0.75
+        };
+    }
+
+    private void ApplyTextTheme()
+    {
+        var titleColor = _isDarkText ? System.Windows.Media.Color.FromRgb(34, 34, 34) : Colors.White;
+        var artistColor = _isDarkText ? System.Windows.Media.Color.FromRgb(102, 102, 102) : System.Windows.Media.Color.FromRgb(200, 200, 200);
+
+        TitleText.Foreground = new SolidColorBrush(titleColor);
+        TitleText.Effect = CreateShadowEffect();
+        ArtistText.Foreground = new SolidColorBrush(artistColor);
+        ArtistText.Effect = CreateShadowEffect();
+
+        for (int i = 0; i < _lyricBlocks.Count; i++)
+        {
+            _lyricBlocks[i].Foreground = GetLineBrush(i == _activeIndex);
+            _lyricBlocks[i].Effect = CreateShadowEffect();
+        }
+    }
+
+    private void UpdateHeaderHoverState()
+    {
+        if (!IsVisible || ActualWidth <= 0 || !GetCursorPos(out var pt))
+            return;
+
+        try
+        {
+            if (!_isClickThrough)
+            {
+                var winTopLeft = PointToScreen(new System.Windows.Point(0, 0));
+                var winBottomRight = PointToScreen(new System.Windows.Point(ActualWidth, ActualHeight));
+                bool overWindow = pt.X >= winTopLeft.X && pt.X <= winBottomRight.X &&
+                                  pt.Y >= winTopLeft.Y && pt.Y <= winBottomRight.Y;
+                if (overWindow != _isMouseOverWindow)
+                {
+                    _isMouseOverWindow = overWindow;
+                    UpdateChromeVisibility();
+                }
+            }
+
+            if (HeaderHoverZone.ActualWidth <= 0) return;
+            var topLeft = HeaderHoverZone.PointToScreen(new System.Windows.Point(0, 0));
+            var bottomRight = HeaderHoverZone.PointToScreen(new System.Windows.Point(HeaderHoverZone.ActualWidth, HeaderHoverZone.ActualHeight));
+
+            bool inside = pt.X >= topLeft.X - 16 && pt.X <= bottomRight.X + 16 &&
+                          pt.Y >= topLeft.Y - 8 && pt.Y <= bottomRight.Y + 4;
+
+            if (inside != _isHoveringHeader)
+            {
+                _isHoveringHeader = inside;
+                MediaControlsPanel.Visibility = inside ? Visibility.Visible : Visibility.Hidden;
+                if (_isClickThrough)
+                    ApplyClickThroughStyle(!inside);
+            }
+        }
+        catch
+        {
+            // Ignore if visual is not yet connected to PresentationSource
+        }
+    }
+
+    private void Timer_Tick(object? sender, EventArgs e)
+    {
+        UpdateHeaderHoverState();
+
+        if (_lyrics.Count > 0)
+        {
+            var currentPos = _isPlaying
+                ? _basePosition + (DateTime.UtcNow - _baseTimestamp)
+                : _basePosition;
+
+            int newIndex = -1;
+            for (int i = 0; i < _lyrics.Count; i++)
+            {
+                if (_lyrics[i].Time <= currentPos)
+                    newIndex = i;
+                else
+                    break;
+            }
+
+            if (newIndex != _activeIndex && newIndex >= 0 && newIndex < _lyricBlocks.Count)
+            {
+                if (_activeIndex >= 0 && _activeIndex < _lyricBlocks.Count)
+                {
+                    _lyricBlocks[_activeIndex].Foreground = GetLineBrush(false);
+                    _lyricBlocks[_activeIndex].FontSize = BaseLyricInactiveFontSize * _fontScale;
+                    _lyricBlocks[_activeIndex].FontWeight = FontWeights.Normal;
+                }
+
+                _activeIndex = newIndex;
+                var activeBlock = _lyricBlocks[_activeIndex];
+                activeBlock.Foreground = GetLineBrush(true);
+                activeBlock.FontSize = BaseLyricActiveFontSize * _fontScale;
+                activeBlock.FontWeight = FontWeights.SemiBold;
+
+                UpdateTargetScrollOffset();
+            }
+        }
+
+        double currentOffset = LyricScrollViewer.VerticalOffset;
+        double diff = _targetScrollOffset - currentOffset;
+        if (Math.Abs(diff) > 0.5)
+        {
+            LyricScrollViewer.ScrollToVerticalOffset(currentOffset + diff * 0.22);
+        }
+    }
+}

@@ -1,0 +1,15 @@
+# .NET build artifacts
+bin/
+obj/
+*.user
+*.suo
+*.pdb
+.vs/
+
+# Runtime logs & local cache
+*.log
+desktop-lyrics.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db

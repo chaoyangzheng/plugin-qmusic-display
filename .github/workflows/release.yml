@@ -1,0 +1,44 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build WPF version
+        run: dotnet build desktop-lyrics/DesktopLyrics.csproj -c Release
+
+      - name: Publish NativeAOT version (win-x64)
+        run: dotnet publish desktop-lyrics-native/DesktopLyricsNative.csproj -c Release -r win-x64
+
+      - name: Stage release assets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Copy-Item "desktop-lyrics-native/bin/Release/net10.0-windows10.0.19041.0/win-x64/publish/DesktopLyricsNative.exe" "release-assets/DesktopLyricsNative.exe"
+          Compress-Archive -Path "release-assets/DesktopLyricsNative.exe" -DestinationPath "release-assets/DesktopLyricsNative-win-x64.zip"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            release-assets/DesktopLyricsNative.exe
+            release-assets/DesktopLyricsNative-win-x64.zip
