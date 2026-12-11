@@ -8,10 +8,24 @@ internal static unsafe class Program
     private const int HOTKEY_ID = 9001;
     private const uint TIMER_ID = 1;
     private const uint TIMER_INTERVAL_MS = 33;
+    private const uint TRAY_ICON_ID = 1001;
+
+    private const uint IDM_TOGGLE_LOCK = 1;
+    private const uint IDM_TOGGLE_VISIBLE = 2;
+    private const uint IDM_PREV = 3;
+    private const uint IDM_PLAY_PAUSE = 4;
+    private const uint IDM_NEXT = 5;
+    private const uint IDM_TOGGLE_THEME = 6;
+    private const uint IDM_NEXT_FONT = 7;
+    private const uint IDM_OPEN_LOG = 8;
+    private const uint IDM_EXIT = 9;
 
     private static readonly WndProcDelegate _wndProcDelegate = WndProc;
     private static IntPtr _hwnd;
     private static IntPtr _gdipToken;
+    private static IntPtr _trayIcon;
+    private static uint _wmTaskbarCreated;
+    private static bool _isHidden;
     private static SmtcLyricService? _service;
 
     // Window state (in physical pixels)
@@ -119,6 +133,9 @@ internal static unsafe class Program
         _service = new SmtcLyricService(_hwnd);
         _service.Log("=== DesktopLyricsNative (NativeAOT) 启动 ===");
 
+        _wmTaskbarCreated = RegisterWindowMessageW("TaskbarCreated");
+        InitTrayIcon();
+
         if (!RegisterHotKey(_hwnd, HOTKEY_ID, MOD_CONTROL | MOD_ALT, VK_L))
             _service.Log("警告: 全局热键 Ctrl+Alt+L 注册失败");
         else
@@ -134,6 +151,7 @@ internal static unsafe class Program
             DispatchMessageW(ref msg);
         }
 
+        RemoveTrayIcon();
         KillTimer(_hwnd, (UIntPtr)TIMER_ID);
         UnregisterHotKey(_hwnd, HOTKEY_ID);
         ReleaseDib();
@@ -143,8 +161,33 @@ internal static unsafe class Program
 
     private static IntPtr WndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
     {
+        if (_wmTaskbarCreated != 0 && msg == _wmTaskbarCreated)
+        {
+            AddTrayIcon();
+            return IntPtr.Zero;
+        }
+
         switch (msg)
         {
+            case WM_TRAYICON:
+                {
+                    uint mouseMsg = (uint)(lParam.ToInt64() & 0xFFFF);
+                    if (mouseMsg == WM_RBUTTONUP)
+                    {
+                        ShowTrayMenu();
+                    }
+                    else if (mouseMsg == WM_LBUTTONDBLCLK)
+                    {
+                        if (_isHidden)
+                        {
+                            _isHidden = false;
+                            ShowWindow(_hwnd, SW_SHOWNA);
+                        }
+                        SetClickThrough(!_isClickThrough);
+                    }
+                    return IntPtr.Zero;
+                }
+
             case WM_APP_STATE_CHANGED:
                 _needsRedraw = true;
                 return IntPtr.Zero;
@@ -334,6 +377,185 @@ internal static unsafe class Program
         _needsRedraw = true;
         RenderAndPresent();
         _service?.Log($"鼠标穿透状态切换为: {enable}");
+    }
+
+    private static void InitTrayIcon()
+    {
+        _trayIcon = CreateTrayIconHandle();
+        AddTrayIcon();
+    }
+
+    private static void AddTrayIcon()
+    {
+        var nid = new NOTIFYICONDATAW
+        {
+            cbSize = (uint)Marshal.SizeOf<NOTIFYICONDATAW>(),
+            hWnd = _hwnd,
+            uID = TRAY_ICON_ID,
+            uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage = WM_TRAYICON,
+            hIcon = _trayIcon
+        };
+        const string tip = "DesktopLyrics (双击切换锁定 / 右键菜单)";
+        for (int i = 0; i < tip.Length && i < 127; i++)
+            nid.szTip[i] = tip[i];
+
+        Shell_NotifyIconW(NIM_ADD, ref nid);
+    }
+
+    private static void RemoveTrayIcon()
+    {
+        var nid = new NOTIFYICONDATAW
+        {
+            cbSize = (uint)Marshal.SizeOf<NOTIFYICONDATAW>(),
+            hWnd = _hwnd,
+            uID = TRAY_ICON_ID
+        };
+        Shell_NotifyIconW(NIM_DELETE, ref nid);
+        if (_trayIcon != IntPtr.Zero)
+        {
+            DestroyIcon(_trayIcon);
+            _trayIcon = IntPtr.Zero;
+        }
+    }
+
+    private static IntPtr CreateTrayIconHandle()
+    {
+        const int size = 32;
+        const int pixelFormat32bppArgb = 0x26200A;
+        if (GdipCreateBitmapFromScan0(size, size, 0, pixelFormat32bppArgb, IntPtr.Zero, out var bmp) != 0)
+            return IntPtr.Zero;
+
+        IntPtr g = IntPtr.Zero;
+        IntPtr bgBrush = IntPtr.Zero;
+        IntPtr textBrush = IntPtr.Zero;
+        IntPtr ff = IntPtr.Zero;
+        IntPtr font = IntPtr.Zero;
+        IntPtr fmt = IntPtr.Zero;
+        IntPtr path = IntPtr.Zero;
+        IntPtr hIcon = IntPtr.Zero;
+
+        try
+        {
+            if (GdipGetImageGraphicsContext(bmp, out g) == 0)
+            {
+                GdipSetSmoothingMode(g, 4);
+                GdipSetTextRenderingHint(g, 4);
+
+                GdipCreateSolidFill(0xFF1DB954, out bgBrush);
+                GdipCreatePath(0, out path);
+                float d = 10f;
+                GdipAddPathArc(path, 1, 1, d, d, 180, 90);
+                GdipAddPathArc(path, size - 1 - d, 1, d, d, 270, 90);
+                GdipAddPathArc(path, size - 1 - d, size - 1 - d, d, d, 0, 90);
+                GdipAddPathArc(path, 1, size - 1 - d, d, d, 90, 90);
+                GdipClosePathFigure(path);
+                GdipFillPath(g, bgBrush, path);
+
+                if (GdipCreateFontFamilyFromName("Microsoft YaHei", IntPtr.Zero, out ff) == 0 &&
+                    GdipCreateFont(ff, 15f, 1, 2, out font) == 0 &&
+                    GdipCreateStringFormat(0, 0, out fmt) == 0 &&
+                    GdipCreateSolidFill(0xFFFFFFFF, out textBrush) == 0)
+                {
+                    GdipSetStringFormatAlign(fmt, 1);
+                    GdipSetStringFormatLineAlign(fmt, 1);
+                    var rect = new RectF(0, 1, size, size);
+                    GdipDrawString(g, "词", 1, font, ref rect, fmt, textBrush);
+                }
+
+                GdipCreateHICONFromBitmap(bmp, out hIcon);
+            }
+        }
+        finally
+        {
+            if (textBrush != IntPtr.Zero) GdipDeleteBrush(textBrush);
+            if (fmt != IntPtr.Zero) GdipDeleteStringFormat(fmt);
+            if (font != IntPtr.Zero) GdipDeleteFont(font);
+            if (ff != IntPtr.Zero) GdipDeleteFontFamily(ff);
+            if (path != IntPtr.Zero) GdipDeletePath(path);
+            if (bgBrush != IntPtr.Zero) GdipDeleteBrush(bgBrush);
+            if (g != IntPtr.Zero) GdipDeleteGraphics(g);
+            GdipDisposeImage(bmp);
+        }
+
+        return hIcon;
+    }
+
+    private static void ShowTrayMenu()
+    {
+        IntPtr menu = CreatePopupMenu();
+        if (menu == IntPtr.Zero) return;
+
+        try
+        {
+            uint lockFlags = MF_STRING | (_isClickThrough ? MF_CHECKED : 0);
+            uint visibleFlags = MF_STRING | (!_isHidden ? MF_CHECKED : 0);
+
+            AppendMenuW(menu, lockFlags, (UIntPtr)IDM_TOGGLE_LOCK, _isClickThrough ? "解锁窗口 (Ctrl+Alt+L)" : "锁定穿透 (Ctrl+Alt+L)");
+            AppendMenuW(menu, visibleFlags, (UIntPtr)IDM_TOGGLE_VISIBLE, _isHidden ? "显示歌词" : "隐藏歌词");
+            AppendMenuW(menu, MF_SEPARATOR, UIntPtr.Zero, null);
+            AppendMenuW(menu, MF_STRING, (UIntPtr)IDM_PREV, "上一曲");
+            AppendMenuW(menu, MF_STRING, (UIntPtr)IDM_PLAY_PAUSE, "播放 / 暂停");
+            AppendMenuW(menu, MF_STRING, (UIntPtr)IDM_NEXT, "下一曲");
+            AppendMenuW(menu, MF_SEPARATOR, UIntPtr.Zero, null);
+            AppendMenuW(menu, MF_STRING, (UIntPtr)IDM_TOGGLE_THEME, _isDarkText ? "切换浅色文字" : "切换深色文字");
+            AppendMenuW(menu, MF_STRING, (UIntPtr)IDM_NEXT_FONT, $"切换字体 (当前: {BuiltInFonts[_fontIndex].Label})");
+            AppendMenuW(menu, MF_STRING, (UIntPtr)IDM_OPEN_LOG, "打开运行日志");
+            AppendMenuW(menu, MF_SEPARATOR, UIntPtr.Zero, null);
+            AppendMenuW(menu, MF_STRING, (UIntPtr)IDM_EXIT, "退出");
+
+            GetCursorPos(out var pt);
+            SetForegroundWindow(_hwnd);
+            uint cmd = TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.X, pt.Y, _hwnd, IntPtr.Zero);
+            PostMessageW(_hwnd, 0, IntPtr.Zero, IntPtr.Zero);
+
+            switch (cmd)
+            {
+                case IDM_TOGGLE_LOCK:
+                    if (_isHidden)
+                    {
+                        _isHidden = false;
+                        ShowWindow(_hwnd, SW_SHOWNA);
+                    }
+                    SetClickThrough(!_isClickThrough);
+                    break;
+                case IDM_TOGGLE_VISIBLE:
+                    _isHidden = !_isHidden;
+                    ShowWindow(_hwnd, _isHidden ? SW_HIDE : SW_SHOWNA);
+                    break;
+                case IDM_PREV:
+                    _ = _service?.PrevAsync();
+                    break;
+                case IDM_PLAY_PAUSE:
+                    _ = _service?.TogglePlayPauseAsync();
+                    break;
+                case IDM_NEXT:
+                    _ = _service?.NextAsync();
+                    break;
+                case IDM_TOGGLE_THEME:
+                    _isDarkText = !_isDarkText;
+                    _needsRedraw = true;
+                    RenderAndPresent();
+                    break;
+                case IDM_NEXT_FONT:
+                    _fontIndex = (_fontIndex + 1) % BuiltInFonts.Length;
+                    _cachedLayoutScale = -1;
+                    _needsRedraw = true;
+                    RenderAndPresent();
+                    _service?.Log($"切换字体为: {BuiltInFonts[_fontIndex].Name}");
+                    break;
+                case IDM_OPEN_LOG:
+                    _service?.OpenLogFile();
+                    break;
+                case IDM_EXIT:
+                    DestroyWindow(_hwnd);
+                    break;
+            }
+        }
+        finally
+        {
+            DestroyMenu(menu);
+        }
     }
 
     private static void ApplyClickThroughStyle(bool transparent)

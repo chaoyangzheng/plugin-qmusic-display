@@ -16,17 +16,41 @@ internal static unsafe class NativeMethods
 
     public const uint WM_DESTROY = 0x0002;
     public const uint WM_PAINT = 0x000F;
+    public const uint WM_COMMAND = 0x0111;
     public const uint WM_NCHITTEST = 0x0084;
     public const uint WM_NCLBUTTONDOWN = 0x00A1;
     public const uint WM_TIMER = 0x0113;
     public const uint WM_MOUSEMOVE = 0x0200;
     public const uint WM_LBUTTONDOWN = 0x0201;
     public const uint WM_LBUTTONUP = 0x0202;
+    public const uint WM_LBUTTONDBLCLK = 0x0203;
+    public const uint WM_RBUTTONUP = 0x0205;
     public const uint WM_MOUSEWHEEL = 0x020A;
     public const uint WM_HOTKEY = 0x0312;
     public const uint WM_DPICHANGED = 0x02E0;
     public const uint WM_USER = 0x0400;
+    public const uint WM_APP = 0x8000;
     public const uint WM_APP_STATE_CHANGED = WM_USER + 1;
+    public const uint WM_TRAYICON = WM_APP + 1;
+
+    public const uint NIM_ADD = 0x00000000;
+    public const uint NIM_MODIFY = 0x00000001;
+    public const uint NIM_DELETE = 0x00000002;
+
+    public const uint NIF_MESSAGE = 0x00000001;
+    public const uint NIF_ICON = 0x00000002;
+    public const uint NIF_TIP = 0x00000004;
+
+    public const uint MF_STRING = 0x00000000;
+    public const uint MF_CHECKED = 0x00000008;
+    public const uint MF_SEPARATOR = 0x00000800;
+
+    public const uint TPM_RIGHTBUTTON = 0x0002;
+    public const uint TPM_NONOTIFY = 0x0080;
+    public const uint TPM_RETURNCMD = 0x0100;
+
+    public const int SW_HIDE = 0;
+    public const int SW_SHOWNA = 8;
 
     public const int HTCAPTION = 2;
 
@@ -141,6 +165,26 @@ internal static unsafe class NativeMethods
         public IntPtr DebugEventCallback;
         public int SuppressBackgroundThread;
         public int SuppressExternalCodecs;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct NOTIFYICONDATAW
+    {
+        public uint cbSize;
+        public IntPtr hWnd;
+        public uint uID;
+        public uint uFlags;
+        public uint uCallbackMessage;
+        public IntPtr hIcon;
+        public fixed char szTip[128];
+        public uint dwState;
+        public uint dwStateMask;
+        public fixed char szInfo[256];
+        public uint uTimeoutOrVersion;
+        public fixed char szInfoTitle[64];
+        public uint dwInfoFlags;
+        public Guid guidItem;
+        public IntPtr hBalloonIcon;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -348,4 +392,46 @@ internal static unsafe class NativeMethods
 
     [DllImport("gdiplus.dll")]
     public static extern int GdipDrawPath(IntPtr graphics, IntPtr pen, IntPtr path);
+
+    [DllImport("gdiplus.dll")]
+    public static extern int GdipCreateBitmapFromScan0(int width, int height, int stride, int format, IntPtr scan0, out IntPtr bitmap);
+
+    [DllImport("gdiplus.dll")]
+    public static extern int GdipGetImageGraphicsContext(IntPtr image, out IntPtr graphics);
+
+    [DllImport("gdiplus.dll")]
+    public static extern int GdipCreateHICONFromBitmap(IntPtr bitmap, out IntPtr hbmReturn);
+
+    [DllImport("gdiplus.dll")]
+    public static extern int GdipDisposeImage(IntPtr image);
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    public static extern bool Shell_NotifyIconW(uint dwMessage, ref NOTIFYICONDATAW lpData);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern uint RegisterWindowMessageW(string lpString);
+
+    [DllImport("user32.dll")]
+    public static extern bool DestroyIcon(IntPtr hIcon);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr CreatePopupMenu();
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern bool AppendMenuW(IntPtr hMenu, uint uFlags, UIntPtr uIDNewItem, string? lpNewItem);
+
+    [DllImport("user32.dll")]
+    public static extern uint TrackPopupMenuEx(IntPtr hmenu, uint fuFlags, int x, int y, IntPtr hwnd, IntPtr lptpm);
+
+    [DllImport("user32.dll")]
+    public static extern bool DestroyMenu(IntPtr hMenu);
+
+    [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr hWnd);
 }
