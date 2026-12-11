@@ -40,22 +40,12 @@ jobs:
           Compress-Archive -Path "release-assets/DesktopLyricsNative.exe" -DestinationPath "release-assets/DesktopLyricsNative-win-x64.zip"
 
       - name: Create or update GitHub Release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $tag = "${{ github.ref_name }}"
-          $assets = @(
-            "release-assets/DesktopLyrics-WPF-win-x64.exe#DesktopLyrics-WPF-win-x64.exe - WPF 轻量单文件版（推荐，需 .NET 10 运行时）",
-            "release-assets/DesktopLyrics-WPF-SelfContained-win-x64.exe#DesktopLyrics-WPF-SelfContained-win-x64.exe - WPF 独立完整单文件版（免运行环境）",
-            "release-assets/DesktopLyricsNative.exe#DesktopLyricsNative.exe - NativeAOT 绿色单文件版（低内存，免运行环境）",
-            "release-assets/DesktopLyricsNative-win-x64.zip#DesktopLyricsNative-win-x64.zip - NativeAOT 单文件压缩包"
-          )
-
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release edit $tag --title "$tag" --notes-file RELEASE_NOTES.md
-            gh release upload $tag @assets --clobber
-          } else {
-            gh release create $tag @assets --title "$tag" --notes-file RELEASE_NOTES.md
-          }
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
+          files: |
+            release-assets/DesktopLyrics-WPF-win-x64.exe
+            release-assets/DesktopLyrics-WPF-SelfContained-win-x64.exe
+            release-assets/DesktopLyricsNative.exe
+            release-assets/DesktopLyricsNative-win-x64.zip
