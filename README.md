@@ -39,6 +39,8 @@
 
 两个版本核心逻辑一致，但由于底层渲染管线不同，**实际界面观感与交互细节存在一定差异**：
 
+> **版本选择建议**：如果机器性能充足、**没有运行压力，优先推荐使用 WPF 版**（基于 DirectWrite 渲染与硬件加速外发光阴影，文字边缘和观感更柔和细腻）；如果追求极致低内存占用或需要免安装运行时的绿色单文件分发，则推荐使用 NativeAOT 原生版。
+
 | 对比项 | WPF 原型版（`desktop-lyrics`） | NativeAOT 原生版（`desktop-lyrics-native`） |
 | :--- | :--- | :--- |
 | **渲染机制** | WPF 硬件加速窗口（`AllowsTransparency` + `OpacityMask`） | Win32 `UpdateLayeredWindow` + GDI+ 逐像素 Alpha 混合 |
