@@ -44,6 +44,22 @@ public partial class SettingsWindow : Window
         PreventSleepCheck.IsChecked = _settings.PreventSleepInSlideshow;
         ExitOnLockCheck.IsChecked = _settings.ExitSlideshowOnLock;
         EnableHotkeyCheck.IsChecked = _settings.EnableGlobalHotkey;
+
+        var dockItem = TaskbarDockModeCombo.Items.OfType<ComboBoxItem>()
+            .FirstOrDefault(i => i.Tag?.ToString() == _settings.TaskbarPlayerDockMode);
+        TaskbarDockModeCombo.SelectedItem = dockItem ?? TaskbarDockModeCombo.Items[0];
+
+        var alignItem = TaskbarAlignCombo.Items.OfType<ComboBoxItem>()
+            .FirstOrDefault(i => i.Tag?.ToString() == _settings.TaskbarPlayerAlign);
+        TaskbarAlignCombo.SelectedItem = alignItem ?? TaskbarAlignCombo.Items[0];
+
+        TaskbarShowTitleCheck.IsChecked = _settings.TaskbarPlayerShowTitle;
+
+        FontFamilyCombo.SelectedIndex = Math.Clamp(_settings.FontIndex, 0, FontFamilyCombo.Items.Count - 1);
+        TextThemeCombo.SelectedIndex = _settings.IsDarkText ? 0 : 1;
+        FontScaleSlider.Value = Math.Clamp(_settings.FontScale, 0.7, 2.2);
+        FontScaleLabel.Text = $"{(int)Math.Round(FontScaleSlider.Value * 100)}%";
+
         PopulateScreens();
     }
 
@@ -82,6 +98,22 @@ public partial class SettingsWindow : Window
         }
         if (LyricsScreenCombo.SelectedItem == null && LyricsScreenCombo.Items.Count > 0)
             LyricsScreenCombo.SelectedIndex = 0;
+
+        TaskbarScreenCombo.Items.Clear();
+        var autoItem = new ComboBoxItem { Content = "自动跟随歌词所在屏幕（默认）", Tag = string.Empty };
+        TaskbarScreenCombo.Items.Add(autoItem);
+        if (string.IsNullOrEmpty(_settings.TaskbarPlayerScreen))
+            TaskbarScreenCombo.SelectedItem = autoItem;
+
+        for (int i = 0; i < allScreens.Length; i++)
+        {
+            var item = new ComboBoxItem { Content = ScreenHelper.Describe(allScreens[i], i), Tag = allScreens[i].DeviceName };
+            TaskbarScreenCombo.Items.Add(item);
+            if (string.Equals(allScreens[i].DeviceName, _settings.TaskbarPlayerScreen, StringComparison.OrdinalIgnoreCase))
+                TaskbarScreenCombo.SelectedItem = item;
+        }
+        if (TaskbarScreenCombo.SelectedItem == null)
+            TaskbarScreenCombo.SelectedItem = autoItem;
     }
 
     private void RefreshScreensBtn_Click(object sender, RoutedEventArgs e) => PopulateScreens();
@@ -145,6 +177,12 @@ public partial class SettingsWindow : Window
             OpacityLabel.Text = $"{(int)Math.Round(e.NewValue * 100)}%";
     }
 
+    private void FontScaleSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (FontScaleLabel != null)
+            FontScaleLabel.Text = $"{(int)Math.Round(e.NewValue * 100)}%";
+    }
+
     private void ApplyToSettings()
     {
         _settings.SlideshowFolder = FolderPathBox.Text.Trim();
@@ -165,6 +203,13 @@ public partial class SettingsWindow : Window
             .Select(c => (string)c.Tag)
             .ToList();
         _settings.LyricsScreen = (LyricsScreenCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? string.Empty;
+        _settings.TaskbarPlayerScreen = (TaskbarScreenCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? string.Empty;
+        _settings.TaskbarPlayerDockMode = (TaskbarDockModeCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "AutoAbove";
+        _settings.TaskbarPlayerAlign = (TaskbarAlignCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "Right";
+        _settings.TaskbarPlayerShowTitle = TaskbarShowTitleCheck.IsChecked == true;
+        _settings.FontIndex = Math.Max(0, FontFamilyCombo.SelectedIndex);
+        _settings.IsDarkText = ((TextThemeCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "Dark") == "Dark";
+        _settings.FontScale = Math.Round(FontScaleSlider.Value, 2);
         _settings.Save();
     }
 

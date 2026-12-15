@@ -1,0 +1,134 @@
+<Window x:Class="DesktopLyrics.TaskbarPlayerWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="DesktopLyricsTaskbarBar"
+        Width="236" Height="34"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ShowActivated="False"
+        ResizeMode="NoResize"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True"
+        MouseRightButtonUp="Window_MouseRightButtonUp">
+    <Window.Resources>
+        <Style x:Key="BarIconButtonStyle" TargetType="Button">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Width" Value="30"/>
+            <Setter Property="Height" Value="28"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bg"
+                                Background="{TemplateBinding Background}"
+                                CornerRadius="5"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center"
+                                              VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bg" Property="Background" Value="{DynamicResource HoverBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bg" Property="Background" Value="{DynamicResource PressedBrush}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <SolidColorBrush x:Key="HoverBrush" Color="#22FFFFFF"/>
+        <SolidColorBrush x:Key="PressedBrush" Color="#38FFFFFF"/>
+        <SolidColorBrush x:Key="IconBrush" Color="#F2FFFFFF"/>
+        <SolidColorBrush x:Key="AccentBrush" Color="#FFFF6A33"/>
+        <SolidColorBrush x:Key="SubTextBrush" Color="#B8FFFFFF"/>
+        <SolidColorBrush x:Key="PillBgBrush" Color="#01000000"/>
+        <SolidColorBrush x:Key="PillHoverBgBrush" Color="#18FFFFFF"/>
+        <SolidColorBrush x:Key="CardBgBrush" Color="#EB202020"/>
+        <SolidColorBrush x:Key="CardHoverBgBrush" Color="#F42A2A2A"/>
+        <SolidColorBrush x:Key="CardBorderBrush" Color="#33FFFFFF"/>
+    </Window.Resources>
+
+    <Border x:Name="RootBorder"
+            CornerRadius="7"
+            Background="{DynamicResource PillBgBrush}"
+            BorderBrush="Transparent"
+            BorderThickness="1"
+            Padding="4,2"
+            MouseEnter="RootBorder_MouseEnter"
+            MouseLeave="RootBorder_MouseLeave">
+        <Grid VerticalAlignment="Center">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+
+            <!-- Media buttons -->
+            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                <Button x:Name="PrevBtn"
+                        Style="{StaticResource BarIconButtonStyle}"
+                        ToolTip="上一曲"
+                        Click="PrevBtn_Click">
+                    <Path Data="M2,2 H3.6 V10 H2 Z M10,2 L4.4,6 L10,10 Z"
+                          Fill="{DynamicResource IconBrush}"
+                          Width="11" Height="11"
+                          Stretch="Uniform"/>
+                </Button>
+
+                <Button x:Name="PlayPauseBtn"
+                        Style="{StaticResource BarIconButtonStyle}"
+                        ToolTip="播放 / 暂停"
+                        Click="PlayPauseBtn_Click"
+                        Margin="1,0">
+                    <Grid Width="12" Height="12">
+                        <Path x:Name="PlayIcon"
+                              Data="M2.5,1.5 L10.5,6 L2.5,10.5 Z"
+                              Fill="{DynamicResource AccentBrush}"
+                              Stretch="Uniform"
+                              Visibility="Visible"/>
+                        <Path x:Name="PauseIcon"
+                              Data="M2,1.5 H4.6 V10.5 H2 Z M7.4,1.5 H10 V10.5 H7.4 Z"
+                              Fill="{DynamicResource AccentBrush}"
+                              Stretch="Uniform"
+                              Visibility="Collapsed"/>
+                    </Grid>
+                </Button>
+
+                <Button x:Name="NextBtn"
+                        Style="{StaticResource BarIconButtonStyle}"
+                        ToolTip="下一曲"
+                        Click="NextBtn_Click">
+                    <Path Data="M2,2 L7.6,6 L2,10 Z M8.4,2 H10 V10 H8.4 Z"
+                          Fill="{DynamicResource IconBrush}"
+                          Width="11" Height="11"
+                          Stretch="Uniform"/>
+                </Button>
+            </StackPanel>
+
+            <!-- Optional song title area (click to toggle lyrics visibility) -->
+            <Border x:Name="TitlePanel"
+                    Grid.Column="1"
+                    Background="Transparent"
+                    CornerRadius="4"
+                    Padding="6,2,6,2"
+                    Margin="2,0,0,0"
+                    Cursor="Hand"
+                    MouseLeftButtonUp="TitlePanel_MouseLeftButtonUp">
+                <TextBlock x:Name="TrackText"
+                           Text="等待播放..."
+                           Foreground="{DynamicResource IconBrush}"
+                           FontFamily="Microsoft YaHei UI"
+                           FontSize="12"
+                           VerticalAlignment="Center"
+                           TextTrimming="CharacterEllipsis"/>
+            </Border>
+        </Grid>
+    </Border>
+</Window>

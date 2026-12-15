@@ -79,9 +79,8 @@ public partial class MainWindow : Window
     private DateTime _baseTimestamp = DateTime.UtcNow;
     private bool _isPlaying;
 
-    // Start unlocked so user can drag position immediately, then click Lock or press Ctrl+Alt+L
+    // Start unlocked so user can drag position immediately, then press Ctrl+Alt+L or use taskbar menu to lock
     private bool _isClickThrough = false;
-    private bool _isHoveringHeader = false;
     private bool _isMouseOverWindow = true;
     private bool _isDarkText = true;
     private double _fontScale = 1.0;
@@ -104,6 +103,7 @@ public partial class MainWindow : Window
     private System.Windows.Forms.ToolStripMenuItem? _clickThroughMenuItem;
     private System.Windows.Forms.ToolStripMenuItem? _slideshowMenuItem;
     private HwndSource? _hwndSource;
+    private TaskbarPlayerWindow? _taskbarBar;
 
     private readonly AppSettings _settings;
     private readonly List<SlideshowMirrorWindow> _mirrorWindows = new();
@@ -117,7 +117,6 @@ public partial class MainWindow : Window
     private ScreenHelper.RECT _savedRect;
     private bool _savedClickThrough;
     private bool _savedDarkText;
-    private DateTime _headerHoverLeaveAt = DateTime.MinValue;
     private bool _isDraggingSlideshowLyrics;
     private System.Windows.Point _lyricsDragStartScreen;
     private double _lyricsDragStartX;
@@ -139,7 +138,11 @@ public partial class MainWindow : Window
         SourceInitialized += (_, _) => RestoreWindowPlacement();
         Loaded += MainWindow_Loaded;
         Closed += MainWindow_Closed;
-        LocationChanged += (_, _) => SchedulePlacementSave();
+        LocationChanged += (_, _) =>
+        {
+            SchedulePlacementSave();
+            _taskbarBar?.NotifyLyricsMoved();
+        };
         SizeChanged += (_, _) => SchedulePlacementSave();
         _placementSaveTimer.Tick += (_, _) =>
         {
@@ -191,11 +194,69 @@ public partial class MainWindow : Window
         SystemEvents.SessionSwitch += SystemEvents_SessionSwitch;
 
         InitTrayIcon();
+        InitTaskbarPlayerBar();
         _isWindowPlacementReady = true;
         ApplySavedPreferences();
         SetClickThrough(_isClickThrough);
         await InitSmtcAsync();
         _timer.Start();
+    }
+
+    private void InitTaskbarPlayerBar()
+    {
+        _taskbarBar = new TaskbarPlayerWindow(_settings, new TaskbarPlayerWindow.PlayerActions
+        {
+            OnPrev = () => _ = SkipPreviousAsync(),
+            OnPlayPause = () => _ = TogglePlayPauseAsync(),
+            OnNext = () => _ = SkipNextAsync(),
+            OnToggleLyricsVisible = ToggleLyricsVisibility,
+            IsLyricsVisible = () => IsVisible,
+            OnToggleLock = () =>
+            {
+                if (!IsVisible) Show();
+                if (_isSlideshowMode) ExitSlideshowMode();
+                else SetClickThrough(!_isClickThrough);
+            },
+            IsLocked = () => _isClickThrough,
+            OnToggleSlideshow = ToggleSlideshowMode,
+            IsSlideshowActive = () => _isSlideshowMode,
+            OnAdjustFontScale = AdjustFontScale,
+            OnResetFontScale = ResetFontScale,
+            GetFontScale = () => _fontScale,
+            BuiltInFonts = BuiltInFonts,
+            GetFontIndex = () => _fontIndex,
+            OnSelectFontIndex = SelectFontIndex,
+            OnToggleTheme = ToggleTheme,
+            IsDarkText = () => _isDarkText,
+            OnOpenSettings = OpenSettingsDialog,
+            OnOpenLog = OpenLogFile,
+            OnExit = Close,
+            GetLyricsScreenDeviceName = GetCurrentLyricsScreenDeviceName,
+            Log = Log
+        });
+        _taskbarBar.Show();
+    }
+
+    private string? GetCurrentLyricsScreenDeviceName()
+    {
+        try
+        {
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd == IntPtr.Zero) return null;
+            return System.Windows.Forms.Screen.FromHandle(hwnd).DeviceName;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void ToggleLyricsVisibility()
+    {
+        if (IsVisible)
+            Hide();
+        else
+            Show();
     }
 
     private void MainWindow_Closed(object? sender, EventArgs e)
@@ -216,6 +277,8 @@ public partial class MainWindow : Window
             _isHotkeyRegistered = false;
         }
         _hwndSource?.RemoveHook(WndProc);
+        try { _taskbarBar?.Close(); } catch { }
+        _taskbarBar = null;
         _trayIcon?.Dispose();
         _http.Dispose();
         Log("=== DesktopLyrics 退出 ===");
@@ -286,6 +349,9 @@ public partial class MainWindow : Window
         };
         _clickThroughMenuItem.Click += (_, _) => SetClickThrough(!_isClickThrough);
 
+        var visibleItem = new System.Windows.Forms.ToolStripMenuItem("显示 / 隐藏桌面歌词");
+        visibleItem.Click += (_, _) => ToggleLyricsVisibility();
+
         var themeItem = new System.Windows.Forms.ToolStripMenuItem("切换文字颜色（深色/浅色）");
         themeItem.Click += (_, _) => ToggleTheme();
 
@@ -302,6 +368,7 @@ public partial class MainWindow : Window
         exitItem.Click += (_, _) => Close();
 
         menu.Items.Add(_clickThroughMenuItem);
+        menu.Items.Add(visibleItem);
         menu.Items.Add(_slideshowMenuItem);
         menu.Items.Add(settingsItem);
         menu.Items.Add(themeItem);
@@ -312,10 +379,16 @@ public partial class MainWindow : Window
         _trayIcon = new System.Windows.Forms.NotifyIcon
         {
             Icon = System.Drawing.SystemIcons.Application,
-            Text = "桌面歌词 (Ctrl+Alt+L 锁定/解锁)",
+            Text = "桌面歌词 (双击锁定/解锁 · 右键菜单)",
             ContextMenuStrip = menu,
             Visible = true
         };
+        _trayIcon.DoubleClick += (_, _) => Dispatcher.Invoke(() =>
+        {
+            if (!IsVisible) Show();
+            if (_isSlideshowMode) ExitSlideshowMode();
+            else SetClickThrough(!_isClickThrough);
+        });
     }
 
     private void SetClickThrough(bool enable)
@@ -332,7 +405,7 @@ public partial class MainWindow : Window
         if (_clickThroughMenuItem != null)
             _clickThroughMenuItem.Checked = enable;
 
-        ApplyClickThroughStyle(enable && !_isHoveringHeader);
+        ApplyClickThroughStyle(enable);
 
         UpdateChromeVisibility();
         ResizeMode = enable ? ResizeMode.NoResize : ResizeMode.CanResizeWithGrip;
@@ -343,7 +416,6 @@ public partial class MainWindow : Window
     {
         bool showChrome = !_isSlideshowMode && !_isClickThrough && _isMouseOverWindow;
         DragBorder.Visibility = showChrome ? Visibility.Visible : Visibility.Hidden;
-        ControlBar.Visibility = showChrome ? Visibility.Visible : Visibility.Collapsed;
         BottomResizeThumb.Visibility = showChrome ? Visibility.Visible : Visibility.Hidden;
         RightResizeThumb.Visibility = showChrome ? Visibility.Visible : Visibility.Hidden;
     }
@@ -421,11 +493,12 @@ public partial class MainWindow : Window
 
     private void ApplySavedPreferences()
     {
-        var (fontName, label) = BuiltInFonts[_fontIndex];
-        FontFamilyBtn.Content = $"字:{label}";
+        var (fontName, _) = BuiltInFonts[_fontIndex];
         var ff = new System.Windows.Media.FontFamily(fontName);
         TitleText.FontFamily = ff;
         ArtistText.FontFamily = ff;
+        foreach (var tb in _lyricBlocks)
+            tb.FontFamily = ff;
         ApplyFontSizes();
         ApplyTextTheme();
     }
@@ -503,6 +576,24 @@ public partial class MainWindow : Window
                 e.Handled = true;
                 return;
             }
+            if (e.Key == Key.Space)
+            {
+                _ = TogglePlayPauseAsync();
+                e.Handled = true;
+                return;
+            }
+            if (e.Key == Key.Left)
+            {
+                _ = SkipPreviousAsync();
+                e.Handled = true;
+                return;
+            }
+            if (e.Key == Key.Right)
+            {
+                _ = SkipNextAsync();
+                e.Handled = true;
+                return;
+            }
             UpdateSlideshowCtrlOverlay();
         }
     }
@@ -569,16 +660,6 @@ public partial class MainWindow : Window
 
     private void ResizeThumb_DragCompleted(object sender, DragCompletedEventArgs e) => SaveWindowPlacement();
 
-    private void LockBtn_Click(object sender, RoutedEventArgs e) => SetClickThrough(true);
-    private void FontDownBtn_Click(object sender, RoutedEventArgs e) => AdjustFontScale(-0.1);
-    private void FontUpBtn_Click(object sender, RoutedEventArgs e) => AdjustFontScale(0.1);
-    private void FontFamilyBtn_Click(object sender, RoutedEventArgs e) => CycleFontFamily();
-    private void ThemeBtn_Click(object sender, RoutedEventArgs e) => ToggleTheme();
-    private void SlideshowBtn_Click(object sender, RoutedEventArgs e) => ToggleSlideshowMode();
-    private void SettingsBtn_Click(object sender, RoutedEventArgs e) => OpenSettingsDialog();
-    private void LogBtn_Click(object sender, RoutedEventArgs e) => OpenLogFile();
-    private void CloseBtn_Click(object sender, RoutedEventArgs e) => Close();
-
     private void Window_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
     {
         if (!_isClickThrough)
@@ -597,6 +678,15 @@ public partial class MainWindow : Window
         Log($"字体缩放调整为: {_fontScale:F2}x");
     }
 
+    private void ResetFontScale()
+    {
+        _fontScale = 1.0;
+        _settings.FontScale = 1.0;
+        _settings.Save();
+        ApplyFontSizes();
+        Log("字体缩放已重置为 1.00x");
+    }
+
     private void UpdateTargetScrollOffset()
     {
         if (_activeIndex < 0 || _activeIndex >= _lyricBlocks.Count) return;
@@ -608,13 +698,12 @@ public partial class MainWindow : Window
         _targetScrollOffset = Math.Max(0, yInScrollViewer - (LyricScrollViewer.ActualHeight * 0.30) + (activeBlock.ActualHeight / 2));
     }
 
-    private void CycleFontFamily()
+    private void SelectFontIndex(int index)
     {
-        _fontIndex = (_fontIndex + 1) % BuiltInFonts.Length;
+        _fontIndex = Math.Clamp(index, 0, BuiltInFonts.Length - 1);
         _settings.FontIndex = _fontIndex;
         _settings.Save();
-        var (fontName, label) = BuiltInFonts[_fontIndex];
-        FontFamilyBtn.Content = $"字:{label}";
+        var (fontName, _) = BuiltInFonts[_fontIndex];
 
         var ff = new System.Windows.Media.FontFamily(fontName);
         TitleText.FontFamily = ff;
@@ -643,7 +732,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void PrevBtn_Click(object sender, RoutedEventArgs e)
+    private async Task SkipPreviousAsync()
     {
         if (_currentSession != null)
         {
@@ -652,7 +741,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void PlayPauseBtn_Click(object sender, RoutedEventArgs e)
+    private async Task TogglePlayPauseAsync()
     {
         if (_currentSession != null)
         {
@@ -661,7 +750,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void NextBtn_Click(object sender, RoutedEventArgs e)
+    private async Task SkipNextAsync()
     {
         if (_currentSession != null)
         {
@@ -711,6 +800,8 @@ public partial class MainWindow : Window
             TitleText.Text = "等待播放音乐...";
             ArtistText.Text = "打开 QQ音乐 即可自动同步";
             _isPlaying = false;
+            _taskbarBar?.UpdateTrack("等待播放...", string.Empty);
+            _taskbarBar?.UpdatePlaybackState(false);
             return;
         }
 
@@ -737,7 +828,7 @@ public partial class MainWindow : Window
         if (_currentSession == null) return;
         var info = _currentSession.GetPlaybackInfo();
         _isPlaying = info.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
-        PlayPauseBtn.Content = _isPlaying ? "⏸" : "▶";
+        _taskbarBar?.UpdatePlaybackState(_isPlaying);
         SyncTimeline();
     }
 
@@ -766,6 +857,7 @@ public partial class MainWindow : Window
 
             TitleText.Text = title;
             ArtistText.Text = string.IsNullOrEmpty(artist) ? "未知歌手" : artist;
+            _taskbarBar?.UpdateTrack(title, artist);
             SyncTimeline();
             var durationSec = (int)Math.Round(_currentSession.GetTimelineProperties().EndTime.TotalSeconds);
 
@@ -1157,56 +1249,19 @@ public partial class MainWindow : Window
 
     private void UpdateHeaderHoverState()
     {
-        if (!IsVisible || ActualWidth <= 0 || !GetCursorPos(out var pt))
+        if (!IsVisible || ActualWidth <= 0 || _isClickThrough || _isSlideshowMode || !GetCursorPos(out var pt))
             return;
 
         try
         {
-            if (!_isClickThrough)
+            var winTopLeft = PointToScreen(new System.Windows.Point(0, 0));
+            var winBottomRight = PointToScreen(new System.Windows.Point(ActualWidth, ActualHeight));
+            bool overWindow = pt.X >= winTopLeft.X && pt.X <= winBottomRight.X &&
+                              pt.Y >= winTopLeft.Y && pt.Y <= winBottomRight.Y;
+            if (overWindow != _isMouseOverWindow)
             {
-                var winTopLeft = PointToScreen(new System.Windows.Point(0, 0));
-                var winBottomRight = PointToScreen(new System.Windows.Point(ActualWidth, ActualHeight));
-                bool overWindow = pt.X >= winTopLeft.X && pt.X <= winBottomRight.X &&
-                                  pt.Y >= winTopLeft.Y && pt.Y <= winBottomRight.Y;
-                if (overWindow != _isMouseOverWindow)
-                {
-                    _isMouseOverWindow = overWindow;
-                    UpdateChromeVisibility();
-                }
-            }
-
-            if (HeaderHoverZone.ActualWidth <= 0) return;
-            var topLeft = HeaderHoverZone.PointToScreen(new System.Windows.Point(0, 0));
-            var bottomRight = HeaderHoverZone.PointToScreen(new System.Windows.Point(HeaderHoverZone.ActualWidth, HeaderHoverZone.ActualHeight));
-
-            bool inside = pt.X >= topLeft.X - 40 && pt.X <= bottomRight.X + 40 &&
-                          pt.Y >= topLeft.Y - 20 && pt.Y <= bottomRight.Y + 14;
-
-            if (inside)
-            {
-                _headerHoverLeaveAt = DateTime.MinValue;
-                if (!_isHoveringHeader)
-                {
-                    _isHoveringHeader = true;
-                    MediaControlsPanel.Visibility = Visibility.Visible;
-                    if (_isClickThrough && !_isSlideshowMode)
-                        ApplyClickThroughStyle(false);
-                }
-            }
-            else if (_isHoveringHeader)
-            {
-                if (_headerHoverLeaveAt == DateTime.MinValue)
-                {
-                    _headerHoverLeaveAt = DateTime.UtcNow;
-                }
-                else if ((DateTime.UtcNow - _headerHoverLeaveAt).TotalMilliseconds >= 200)
-                {
-                    _isHoveringHeader = false;
-                    _headerHoverLeaveAt = DateTime.MinValue;
-                    MediaControlsPanel.Visibility = Visibility.Hidden;
-                    if (_isClickThrough && !_isSlideshowMode)
-                        ApplyClickThroughStyle(true);
-                }
+                _isMouseOverWindow = overWindow;
+                UpdateChromeVisibility();
             }
         }
         catch
@@ -1271,7 +1326,13 @@ public partial class MainWindow : Window
         };
         if (win.ShowDialog() == true)
         {
+            _fontScale = Math.Clamp(_settings.FontScale, 0.7, 2.2);
+            _fontIndex = Math.Clamp(_settings.FontIndex, 0, BuiltInFonts.Length - 1);
+            if (!_isSlideshowMode)
+                _isDarkText = _settings.IsDarkText;
+            ApplySavedPreferences();
             ApplyHotkeySetting();
+            _taskbarBar?.RefreshLayout();
             if (win.ResetPlacementRequested && !_isSlideshowMode)
             {
                 Width = 620;
@@ -1328,7 +1389,6 @@ public partial class MainWindow : Window
         _isSlideshowMode = true;
         // The immersive window must always be interactive: drop any lock/click-through state while it is active
         _isClickThrough = false;
-        _isHoveringHeader = false;
         if (_clickThroughMenuItem != null)
             _clickThroughMenuItem.Checked = false;
         if (_slideshowMenuItem != null)

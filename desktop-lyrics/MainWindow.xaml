@@ -21,7 +21,7 @@
         <Grid x:Name="SlideshowLayer" Visibility="Collapsed">
             <local:SlideshowBackground x:Name="SlideshowBg"/>
             <TextBlock x:Name="SlideshowHintText"
-                       Text="沉浸轮播 · 按住 Ctrl 拖动歌词 · Esc 退出"
+                       Text="沉浸轮播 · 按住 Ctrl 拖动歌词 · 空格暂停 · ←/→ 切歌 · Esc 退出"
                        IsHitTestVisible="False"
                        Foreground="#80FFFFFF"
                        FontSize="12"
@@ -59,120 +59,8 @@
                DragCompleted="ResizeThumb_DragCompleted"/>
 
         <Grid x:Name="MainContentGrid" Margin="14">
-            <Grid.RowDefinitions>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="*"/>
-            </Grid.RowDefinitions>
-
-            <!-- Control Bar (collapsed when locked / click-through) -->
-            <Border x:Name="ControlBar"
-                    Grid.Row="0"
-                    Background="#CC222222"
-                    CornerRadius="8"
-                    Padding="8,4"
-                    Margin="0,0,0,8"
-                    HorizontalAlignment="Center"
-                    Visibility="Visible">
-                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                    <TextBlock Text="按住此处拖动"
-                               Foreground="#CCCCCC"
-                               FontSize="11"
-                               VerticalAlignment="Center"
-                               Margin="4,0,10,0"/>
-                    <Button x:Name="LockBtn"
-                            Content="🔒 锁定穿透 (Ctrl+Alt+L)"
-                            Click="LockBtn_Click"
-                            Background="#FF6A33"
-                            Foreground="White"
-                            BorderThickness="0"
-                            Padding="8,3"
-                            FontSize="11"
-                            Cursor="Hand"
-                            Margin="0,0,6,0"/>
-                    <Button Content="A-"
-                            Click="FontDownBtn_Click"
-                            ToolTip="缩小字体"
-                            Background="#444444"
-                            Foreground="White"
-                            BorderThickness="0"
-                            Padding="7,3"
-                            FontSize="11"
-                            Cursor="Hand"
-                            Margin="0,0,4,0"/>
-                    <Button Content="A+"
-                            Click="FontUpBtn_Click"
-                            ToolTip="放大字体"
-                            Background="#444444"
-                            Foreground="White"
-                            BorderThickness="0"
-                            Padding="7,3"
-                            FontSize="11"
-                            Cursor="Hand"
-                            Margin="0,0,4,0"/>
-                    <Button x:Name="FontFamilyBtn"
-                            Content="字:雅黑"
-                            Click="FontFamilyBtn_Click"
-                            ToolTip="切换系统字体"
-                            Background="#444444"
-                            Foreground="White"
-                            BorderThickness="0"
-                            Padding="7,3"
-                            FontSize="11"
-                            Cursor="Hand"
-                            Margin="0,0,6,0"/>
-                    <Button Content="🎨 换色"
-                            Click="ThemeBtn_Click"
-                            Background="#444444"
-                            Foreground="White"
-                            BorderThickness="0"
-                            Padding="7,3"
-                            FontSize="11"
-                            Cursor="Hand"
-                            Margin="0,0,6,0"/>
-                    <Button x:Name="SlideshowBtn"
-                            Content="🖼 沉浸"
-                            Click="SlideshowBtn_Click"
-                            ToolTip="进入全屏图片轮播 + 歌词模式"
-                            Background="#1DB954"
-                            Foreground="White"
-                            BorderThickness="0"
-                            Padding="7,3"
-                            FontSize="11"
-                            Cursor="Hand"
-                            Margin="0,0,4,0"/>
-                    <Button Content="⚙ 设置"
-                            Click="SettingsBtn_Click"
-                            ToolTip="配置轮播图片文件夹与动效"
-                            Background="#444444"
-                            Foreground="White"
-                            BorderThickness="0"
-                            Padding="7,3"
-                            FontSize="11"
-                            Cursor="Hand"
-                            Margin="0,0,6,0"/>
-                    <Button Content="📄 日志"
-                            Click="LogBtn_Click"
-                            Background="#444444"
-                            Foreground="White"
-                            BorderThickness="0"
-                            Padding="7,3"
-                            FontSize="11"
-                            Cursor="Hand"
-                            Margin="0,0,6,0"/>
-                    <Button Content="✕"
-                            Click="CloseBtn_Click"
-                            Background="#444444"
-                            Foreground="White"
-                            BorderThickness="0"
-                            Padding="7,3"
-                            FontSize="11"
-                            Cursor="Hand"/>
-                </StackPanel>
-            </Border>
-
             <!-- Draggable & Ctrl-Resizable Lyrics Host (in slideshow mode, hold Ctrl to move/resize) -->
             <Grid x:Name="LyricsHostGrid"
-                  Grid.Row="1"
                   Background="#01000000"
                   MouseLeftButtonDown="LyricsHostGrid_MouseLeftButtonDown"
                   MouseMove="LyricsHostGrid_MouseMove"
@@ -232,53 +120,10 @@
                     </Thumb.Template>
                 </Thumb>
 
-            <!-- Song Title & Artist + Hover Media Controls -->
-            <StackPanel x:Name="HeaderHoverZone"
-                        Grid.Row="0"
+            <!-- Song Title & Artist -->
+            <StackPanel Grid.Row="0"
                         HorizontalAlignment="Center"
                         Margin="0,0,0,8">
-                <!-- Media Controls (hidden by default, revealed on hover) -->
-                <Border x:Name="MediaControlsPanel"
-                        Background="#CC222222"
-                        CornerRadius="14"
-                        Padding="6,3"
-                        Margin="0,0,0,6"
-                        HorizontalAlignment="Center"
-                        Visibility="Hidden">
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <Button Content="⏮"
-                                Click="PrevBtn_Click"
-                                ToolTip="上一曲"
-                                Background="#01000000"
-                                Foreground="White"
-                                BorderThickness="0"
-                                Width="30" Height="24"
-                                FontSize="12"
-                                Cursor="Hand"/>
-                        <Button x:Name="PlayPauseBtn"
-                                Content="▶"
-                                Click="PlayPauseBtn_Click"
-                                ToolTip="播放 / 暂停"
-                                Background="#01000000"
-                                Foreground="#FF6A33"
-                                BorderThickness="0"
-                                Width="34" Height="24"
-                                FontSize="13"
-                                FontWeight="Bold"
-                                Cursor="Hand"
-                                Margin="2,0"/>
-                        <Button Content="⏭"
-                                Click="NextBtn_Click"
-                                ToolTip="下一曲"
-                                Background="#01000000"
-                                Foreground="White"
-                                BorderThickness="0"
-                                Width="30" Height="24"
-                                FontSize="12"
-                                Cursor="Hand"/>
-                    </StackPanel>
-                </Border>
-
                 <TextBlock x:Name="TitleText"
                            Text="等待播放音乐..."
                            FontFamily="Microsoft YaHei UI"

@@ -31,6 +31,13 @@ public sealed class AppSettings
     public double? WindowWidth { get; set; }
     public double? WindowHeight { get; set; }
 
+    // Taskbar mini player bar settings
+    public string TaskbarPlayerScreen { get; set; } = string.Empty; // DeviceName; empty = auto-follow lyrics window screen
+    public string TaskbarPlayerDockMode { get; set; } = "AutoAbove"; // "AutoAbove" | "AlwaysAbove" | "InTaskbar"
+    public string TaskbarPlayerAlign { get; set; } = "Right"; // "Right" (left of tray) | "Left"
+    public bool TaskbarPlayerShowTitle { get; set; } = true;
+    public int TaskbarPlayerOffsetX { get; set; } = 0;
+
     private static string SettingsPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "DesktopLyrics",
